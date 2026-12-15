@@ -9,13 +9,16 @@
     "start": "node dist/src/index.js",
     "export:contract": "tsx scripts/export-api-contract.ts",
     "seed:scenarios": "node scripts/seed-scenarios.mjs",
-    "seed:fixed-catalog": "node scripts/seed-fixed-catalog.mjs"
+    "seed:fixed-catalog": "node scripts/seed-fixed-catalog.mjs",
+    "passwords:hash-legacy": "node scripts/hash-legacy-passwords.mjs"
   },
   "dependencies": {
     "@types/web-push": "^3.6.4",
+    "bcryptjs": "^3.0.3",
     "cors": "^2.8.5",
     "express": "^4.21.2",
     "helmet": "^8.1.0",
+    "jsonwebtoken": "^9.0.3",
     "morgan": "^1.10.0",
     "mysql2": "^3.14.1",
     "nodemailer": "^8.0.4",
@@ -29,6 +32,7 @@
   "devDependencies": {
     "@types/cors": "^2.8.17",
     "@types/express": "^5.0.1",
+    "@types/jsonwebtoken": "^9.0.10",
     "@types/morgan": "^1.9.9",
     "@types/node": "^22.13.11",
     "@types/nodemailer": "^7.0.11",
