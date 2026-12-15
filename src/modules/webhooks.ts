@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { finalizeOrderPayment } from "../services/orders";
 import Stripe from "stripe";
-import { execute, query, queryOne, withTransaction } from "../core/db";
+import { execute, hasColumn, query, queryOne, withTransaction } from "../core/db";
 import { ApiError } from "../core/errors";
 import { asyncHandler, ok } from "../core/http";
 import { sendEventEmail } from "../services/email";
@@ -28,33 +28,87 @@ type StripeInvoiceLike = Stripe.Invoice & {
   };
 };
 
+type StripeInvoiceCompat = StripeInvoiceLike & {
+  parent?: { subscription_details?: { subscription?: string | Stripe.Subscription | null } | null } | null;
+  total_taxes?: Array<{ amount?: number | null }> | null;
+  payments?: { data?: Array<{ payment?: { payment_intent?: string | Stripe.PaymentIntent | null } | null }> } | null;
+};
+
+function stripeId(value: string | { id: string } | null | undefined) {
+  if (!value) return null;
+  return typeof value === "string" ? value : value.id ?? null;
+}
+
+// Depuis l'API Stripe 2025-03-31 (basil), la periode courante est portee par les items
+// de l'abonnement et non plus par l'abonnement lui-meme. On gere les deux formats.
+function resolveStripePeriod(subscription: Stripe.Subscription, invoice?: StripeInvoiceLike | null) {
+  const typed = subscription as Stripe.Subscription & {
+    current_period_start?: number | null;
+    current_period_end?: number | null;
+  };
+  const items = subscription.items?.data ?? [];
+  const itemStarts = items
+    .map((item) => (item as Stripe.SubscriptionItem & { current_period_start?: number | null }).current_period_start ?? null)
+    .filter((value): value is number => typeof value === "number");
+  const itemEnds = items
+    .map((item) => (item as Stripe.SubscriptionItem & { current_period_end?: number | null }).current_period_end ?? null)
+    .filter((value): value is number => typeof value === "number");
+  const lineStarts =
+    invoice?.lines?.data?.map((line) => line.period?.start ?? null).filter((v): v is number => typeof v === "number") ?? [];
+  const lineEnds =
+    invoice?.lines?.data?.map((line) => line.period?.end ?? null).filter((v): v is number => typeof v === "number") ?? [];
+
+  const start =
+    typeof typed.current_period_start === "number"
+      ? typed.current_period_start
+      : itemStarts.length > 0
+        ? Math.min(...itemStarts)
+        : lineStarts.length > 0
+          ? Math.min(...lineStarts)
+          : null;
+  const end =
+    typeof typed.current_period_end === "number"
+      ? typed.current_period_end
+      : itemEnds.length > 0
+        ? Math.max(...itemEnds)
+        : lineEnds.length > 0
+          ? Math.max(...lineEnds)
+          : null;
+  return { start, end };
+}
+
 function resolveStripePeriodEnd(subscription: Stripe.Subscription, invoice?: StripeInvoiceLike | null) {
-  const directPeriodEnd = (subscription as Stripe.Subscription & { current_period_end?: number | null }).current_period_end;
-  if (typeof directPeriodEnd === "number") {
-    return directPeriodEnd;
+  return resolveStripePeriod(subscription, invoice).end;
+}
+
+function invoiceSubscriptionId(invoice: StripeInvoiceCompat) {
+  return stripeId(invoice.subscription as any) ?? stripeId(invoice.parent?.subscription_details?.subscription as any);
+}
+
+function invoicePaymentIntentId(invoice: StripeInvoiceCompat) {
+  const direct = stripeId(invoice.payment_intent as any);
+  if (direct) return direct;
+  for (const entry of invoice.payments?.data ?? []) {
+    const id = stripeId(entry.payment?.payment_intent as any);
+    if (id) return id;
   }
-
-  const invoiceLineEnds =
-    invoice?.lines?.data
-      ?.map((line) => line.period?.end ?? null)
-      .filter((value): value is number => typeof value === "number") ?? [];
-  if (invoiceLineEnds.length > 0) {
-    return Math.max(...invoiceLineEnds);
-  }
-
-  const itemPeriodEnds =
-    subscription.items.data
-      .map((item) => {
-        const typedItem = item as Stripe.SubscriptionItem & { current_period_end?: number | null };
-        return typedItem.current_period_end ?? null;
-      })
-      .filter((value): value is number => typeof value === "number");
-
-  if (itemPeriodEnds.length > 0) {
-    return Math.max(...itemPeriodEnds);
-  }
-
   return null;
+}
+
+function invoiceTaxCents(invoice: StripeInvoiceCompat) {
+  if (typeof invoice.tax === "number") return invoice.tax;
+  if (Array.isArray(invoice.total_taxes)) {
+    return invoice.total_taxes.reduce((sum, tax) => sum + (tax.amount ?? 0), 0);
+  }
+  return null;
+}
+
+async function retrieveInvoiceWithPayments(invoiceId: string) {
+  try {
+    return (await getStripeClient().invoices.retrieve(invoiceId, { expand: ["payments"] })) as StripeInvoiceCompat;
+  } catch {
+    return (await getStripeClient().invoices.retrieve(invoiceId)) as StripeInvoiceCompat;
+  }
 }
 
 async function markPaymentFailed(paymentIntentId: string) {
@@ -257,11 +311,18 @@ async function markStripeEventProcessed(event: Stripe.Event) {
   });
 }
 
-async function syncSubscriptionFromStripeSubscription(subscription: Stripe.Subscription) {
+export async function syncSubscriptionFromStripeSubscription(
+  subscription: Stripe.Subscription,
+  invoice?: StripeInvoiceLike | null,
+) {
   const localStatus = mapStripeSubscriptionStatus(subscription.status);
-  const currentPeriodEnd = resolveStripePeriodEnd(subscription);
+  const { start: periodStart, end: periodEnd } = resolveStripePeriod(subscription, invoice);
+  const endedAt = (subscription as Stripe.Subscription & { ended_at?: number | null }).ended_at ?? null;
+  // Abonnement termine : la fin est la date reelle d'arret ; sinon la fin de la periode payee.
+  const endsAtUnix = localStatus === "cancelled" || localStatus === "expired" ? endedAt ?? periodEnd : periodEnd;
+  // Debut : date de debut de l'abonnement Stripe (premier paiement), sinon debut de periode courante.
+  const startsAtUnix = subscription.start_date ?? periodStart;
   const localSubscriptionId =
-    subscription.metadata?.local_subscription_id ??
     (
       await queryOne<{ id: string }>(
         `SELECT id
@@ -270,33 +331,40 @@ async function syncSubscriptionFromStripeSubscription(subscription: Stripe.Subsc
           LIMIT 1`,
         [subscription.id],
       )
-    )?.id;
+    )?.id ??
+    subscription.metadata?.local_subscription_id ??
+    null;
 
   if (!localSubscriptionId) {
-    return;
+    return null;
   }
 
-  await withTransaction(async (connection) => {
-    await connection.execute(
-      `UPDATE subscriptions
-          SET stripe_subscription_id = ?,
-              status = ?,
-              starts_at = COALESCE(starts_at, FROM_UNIXTIME(?)),
-              ends_at = CASE WHEN ? IS NULL THEN NULL ELSE FROM_UNIXTIME(?) END,
-              cancel_at_period_end = ?,
-              updated_at = NOW()
-        WHERE id = ?`,
-      [
-        subscription.id,
-        localStatus,
-        subscription.start_date,
-        currentPeriodEnd,
-        currentPeriodEnd,
-        subscription.cancel_at_period_end ? 1 : 0,
-        localSubscriptionId,
-      ],
-    );
-  });
+  // NB : MySQL evalue les affectations de gauche a droite, starts_at doit donc etre calcule
+  // avant la mise a jour de status (on remplace la date provisoire quand le forfait passe actif).
+  await execute(
+    `UPDATE subscriptions
+        SET starts_at = CASE
+                          WHEN ? IS NULL THEN starts_at
+                          WHEN starts_at IS NULL OR status = 'inactive' THEN FROM_UNIXTIME(?)
+                          ELSE starts_at
+                        END,
+            stripe_subscription_id = ?,
+            status = ?,
+            ends_at = CASE WHEN ? IS NULL THEN ends_at ELSE FROM_UNIXTIME(?) END,
+            cancel_at_period_end = ?,
+            updated_at = NOW()
+      WHERE id = ?`,
+    [
+      startsAtUnix ?? null,
+      startsAtUnix ?? null,
+      subscription.id,
+      localStatus,
+      endsAtUnix ?? null,
+      endsAtUnix ?? null,
+      subscription.cancel_at_period_end ? 1 : 0,
+      localSubscriptionId,
+    ],
+  );
 
   // Un nouveau forfait paye remplace l'ancien : on clot les autres abonnements du prestataire
   // (et on arrete leur facturation Stripe) seulement une fois le nouveau confirme.
@@ -318,15 +386,23 @@ async function syncSubscriptionFromStripeSubscription(subscription: Stripe.Subsc
           console.error("[stripe] cancel replaced subscription failed", other.stripe_subscription_id, error);
         }
       }
+      // L'ancien forfait se termine au moment ou le nouveau commence.
       await execute(
-        `UPDATE subscriptions SET status = 'expired', ends_at = NOW(), cancel_at_period_end = 0, updated_at = NOW() WHERE id = ?`,
-        [other.id],
+        `UPDATE subscriptions
+            SET status = 'expired',
+                ends_at = CASE WHEN ? IS NULL THEN NOW() ELSE FROM_UNIXTIME(?) END,
+                cancel_at_period_end = 0,
+                updated_at = NOW()
+          WHERE id = ?`,
+        [startsAtUnix ?? null, startsAtUnix ?? null, other.id],
       );
     }
   }
+
+  return localSubscriptionId;
 }
 
-async function ensureSubscriptionCheckoutPaymentRecorded(session: Stripe.Checkout.Session) {
+export async function ensureSubscriptionCheckoutPaymentRecorded(session: Stripe.Checkout.Session) {
   if (session.mode !== "subscription" || !session.subscription) {
     return;
   }
@@ -336,40 +412,39 @@ async function ensureSubscriptionCheckoutPaymentRecorded(session: Stripe.Checkou
       ? await getStripeClient().subscriptions.retrieve(session.subscription)
       : session.subscription;
 
-  await syncSubscriptionFromStripeSubscription(stripeSubscription);
-
-  const localSubscriptionId =
-    stripeSubscription.metadata?.local_subscription_id ??
-    session.metadata?.local_subscription_id ??
-    null;
-  const userId = stripeSubscription.metadata?.user_id ?? session.metadata?.user_id ?? null;
-
-  if (!localSubscriptionId || !userId) {
-    return;
+  // Le lien abonnement local <-> Stripe vient de la session si les metadonnees de l'abonnement manquent.
+  if (!stripeSubscription.metadata?.local_subscription_id && session.metadata?.local_subscription_id) {
+    await execute(
+      `UPDATE subscriptions SET stripe_subscription_id = ? WHERE id = ? AND stripe_subscription_id IS NULL`,
+      [stripeSubscription.id, session.metadata.local_subscription_id],
+    );
   }
 
-  const latestInvoice: StripeInvoiceLike | null =
-    typeof stripeSubscription.latest_invoice === "string"
-      ? ((await getStripeClient().invoices.retrieve(stripeSubscription.latest_invoice, {
-          expand: ["payment_intent"],
-        })) as StripeInvoiceLike)
-      : ((stripeSubscription.latest_invoice as StripeInvoiceLike | null) ?? null);
-
-
-  if (latestInvoice?.status !== "paid") {
-    return;
-  }
-
-  await handleSubscriptionInvoicePaid(latestInvoice);
+  await syncStripeSubscriptionAndLatestInvoice(stripeSubscription);
 }
 
-async function handleSubscriptionInvoicePaid(invoice: StripeInvoiceLike) {
-  const stripeSubscriptionId = typeof invoice.subscription === "string" ? invoice.subscription : invoice.subscription?.id;
-  const paymentIntentId = typeof invoice.payment_intent === "string" ? invoice.payment_intent : invoice.payment_intent?.id;
+// Synchronise statut + dates et enregistre le paiement de la derniere facture si elle est payee.
+export async function syncStripeSubscriptionAndLatestInvoice(stripeSubscription: Stripe.Subscription) {
+  const latestInvoiceId = stripeId(stripeSubscription.latest_invoice as any);
+  const latestInvoice = latestInvoiceId ? await retrieveInvoiceWithPayments(latestInvoiceId) : null;
 
+  await syncSubscriptionFromStripeSubscription(stripeSubscription, latestInvoice);
+
+  if (latestInvoice?.status === "paid") {
+    await handleSubscriptionInvoicePaid(latestInvoice, stripeSubscription);
+  }
+}
+
+async function handleSubscriptionInvoicePaid(rawInvoice: StripeInvoiceCompat, knownSubscription?: Stripe.Subscription) {
+  const stripeSubscriptionId = invoiceSubscriptionId(rawInvoice);
   if (!stripeSubscriptionId) {
     return;
   }
+
+  // Les evenements recents ne contiennent plus payment_intent : on recharge la facture avec ses paiements.
+  const invoice =
+    invoicePaymentIntentId(rawInvoice) || !rawInvoice.id ? rawInvoice : await retrieveInvoiceWithPayments(rawInvoice.id);
+  const paymentIntentId = invoicePaymentIntentId(invoice);
 
   const subscription = await queryOne<{
     id: string;
@@ -383,8 +458,11 @@ async function handleSubscriptionInvoicePaid(invoice: StripeInvoiceLike) {
     [stripeSubscriptionId],
   );
 
-  const stripeSubscription = await getStripeClient().subscriptions.retrieve(stripeSubscriptionId);
-  await syncSubscriptionFromStripeSubscription(stripeSubscription);
+  const stripeSubscription =
+    knownSubscription?.id === stripeSubscriptionId
+      ? knownSubscription
+      : await getStripeClient().subscriptions.retrieve(stripeSubscriptionId);
+  await syncSubscriptionFromStripeSubscription(stripeSubscription, invoice);
   const currentPeriodEnd = resolveStripePeriodEnd(stripeSubscription, invoice);
 
   const localSubscription =
@@ -427,18 +505,21 @@ async function handleSubscriptionInvoicePaid(invoice: StripeInvoiceLike) {
 
   let invoiceRecord: any = null;
   let createdPayment = false;
-  const subtotalCents = invoice.subtotal ?? Math.max((invoice.total ?? 0) - (invoice.tax ?? 0), 0);
-  const taxCents = invoice.tax ?? Math.max((invoice.total ?? 0) - subtotalCents, 0);
+  const invoiceTax = invoiceTaxCents(invoice);
+  const subtotalCents = invoice.subtotal ?? Math.max((invoice.total ?? 0) - (invoiceTax ?? 0), 0);
+  const taxCents = invoiceTax ?? Math.max((invoice.total ?? 0) - subtotalCents, 0);
   const totalCents = invoice.total ?? subtotalCents + taxCents;
 
   await withTransaction(async (connection) => {
-    const paymentLookupSql = paymentIntentId
-      ? `SELECT * FROM payments WHERE provider_payment_intent_id = ? LIMIT 1`
-      : `SELECT * FROM payments WHERE provider_checkout_session_id = ? LIMIT 1`;
-    const paymentLookupValue = paymentIntentId ?? invoice.id;
+    // Verrou sur l'abonnement : webhook et rapprochement a l'affichage peuvent arriver en meme temps.
+    await connection.query(`SELECT id FROM subscriptions WHERE id = ? FOR UPDATE`, [localSubscription.id]);
     const [paymentRows] = await connection.query<any[]>(
-      paymentLookupSql,
-      [paymentLookupValue],
+      `SELECT * FROM payments
+        WHERE (? IS NOT NULL AND provider_payment_intent_id = ?)
+           OR provider_checkout_session_id = ?
+        ORDER BY created_at ASC
+        LIMIT 1`,
+      [paymentIntentId ?? null, paymentIntentId ?? null, invoice.id],
     );
     const existingPayment = (paymentRows as any[])[0] ?? null;
     const paymentId = existingPayment?.id ?? createId("pay");
@@ -455,6 +536,7 @@ async function handleSubscriptionInvoicePaid(invoice: StripeInvoiceLike) {
                 total_amount_cents = ?,
                 currency = ?,
                 provider = 'stripe',
+                provider_payment_intent_id = COALESCE(provider_payment_intent_id, ?),
                 provider_checkout_session_id = COALESCE(provider_checkout_session_id, ?),
                 status = 'paid',
                 paid_at = COALESCE(paid_at, CASE WHEN ? IS NULL THEN NOW() ELSE FROM_UNIXTIME(?) END),
@@ -466,6 +548,7 @@ async function handleSubscriptionInvoicePaid(invoice: StripeInvoiceLike) {
           taxCents,
           totalCents,
           (invoice.currency ?? "cad").toUpperCase(),
+          paymentIntentId ?? null,
           invoice.id,
           paidAtUnix,
           paidAtUnix,
@@ -553,8 +636,8 @@ async function handleSubscriptionInvoicePaid(invoice: StripeInvoiceLike) {
     });
   }
 
-  // Notification in-app pour la disponibilite du recu
-  if (invoiceRecord) {
+  // Notification in-app pour la disponibilite du recu (une seule fois par paiement)
+  if (invoiceRecord && createdPayment) {
     await createInAppNotification(
       null,
       localSubscription.user_id,
@@ -562,6 +645,69 @@ async function handleSubscriptionInvoicePaid(invoice: StripeInvoiceLike) {
       "Recu disponible",
       `Votre recu ${invoiceRecord.invoice_number} est disponible.`,
     );
+  }
+}
+
+const reconcileThrottle = new Map<string, number>();
+
+/**
+ * Rapprochement avec Stripe a l'affichage des abonnements : si le webhook n'est pas
+ * (encore) arrive, on lit directement la session de paiement / l'abonnement Stripe pour
+ * activer le forfait avec ses vraies dates, et on rattrape un renouvellement manque.
+ */
+export async function reconcileProviderSubscriptions(providerProfileId: string) {
+  const now = Date.now();
+  const last = reconcileThrottle.get(providerProfileId) ?? 0;
+  if (now - last < 5_000) return;
+  reconcileThrottle.set(providerProfileId, now);
+
+  const hasSessionCol = await hasColumn("subscriptions", "stripe_checkout_session_id");
+  const rows = await query<{
+    id: string;
+    status: string;
+    stripe_subscription_id: string | null;
+    stripe_checkout_session_id: string | null;
+  }>(
+    `SELECT id, status, stripe_subscription_id,
+            ${hasSessionCol ? "stripe_checkout_session_id" : "NULL AS stripe_checkout_session_id"}
+       FROM subscriptions
+      WHERE provider_profile_id = ?
+        AND (
+              (status = 'inactive' AND created_at >= NOW() - INTERVAL 3 DAY)
+           OR (status IN ('active', 'trial', 'past_due') AND stripe_subscription_id IS NOT NULL
+               AND (ends_at IS NULL OR ends_at < NOW()))
+        )
+      ORDER BY created_at DESC
+      LIMIT 5`,
+    [providerProfileId],
+  );
+
+  const stripe = getStripeClient();
+  for (const row of rows) {
+    try {
+      if (row.stripe_subscription_id) {
+        const subscription = await stripe.subscriptions.retrieve(row.stripe_subscription_id);
+        await syncStripeSubscriptionAndLatestInvoice(subscription);
+        continue;
+      }
+      if (row.stripe_checkout_session_id) {
+        const session = await stripe.checkout.sessions.retrieve(row.stripe_checkout_session_id);
+        if (session.status === "complete" && session.subscription) {
+          await ensureSubscriptionCheckoutPaymentRecorded(session);
+        }
+        continue;
+      }
+      // Ancien enregistrement sans session : on retrouve l'abonnement Stripe par ses metadonnees.
+      const found = await stripe.subscriptions.search({
+        query: `metadata['local_subscription_id']:'${row.id.replace(/'/g, "")}'`,
+        limit: 1,
+      });
+      if (found.data[0]) {
+        await syncStripeSubscriptionAndLatestInvoice(found.data[0]);
+      }
+    } catch (error) {
+      console.error("[stripe] reconcile subscription failed", row.id, error);
+    }
   }
 }
 
@@ -630,7 +776,7 @@ export function webhooksRouter() {
           await syncSubscriptionFromStripeSubscription(event.data.object as Stripe.Subscription);
           break;
         case "invoice.paid":
-          await handleSubscriptionInvoicePaid(event.data.object as Stripe.Invoice);
+          await handleSubscriptionInvoicePaid(event.data.object as StripeInvoiceCompat);
           break;
         default:
           break;
