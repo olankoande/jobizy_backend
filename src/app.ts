@@ -85,10 +85,12 @@ export function createApp() {
   app.use("/api/v1", catalogRouter());
   app.use("/api/v1", providersRouter());
   app.use("/api/v1", ordersRouter());
+  // Stripe calls the webhook without a session: it must be mounted before
+  // requestsRouter, whose router-level authRequired applies to every later router.
+  app.use("/api/v1", webhooksRouter());
   app.use("/api/v1", requestsRouter());
   app.use("/api/v1", billingRouter());
   app.use("/api/v1", referralsRouter());
-  app.use("/api/v1", webhooksRouter());
   app.use("/api/v1", adminFixedPricingRouter());
   app.use("/api/v1", adminRouter());
 
