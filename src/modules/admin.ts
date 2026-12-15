@@ -5,6 +5,7 @@ import { execute, hasColumn, query, queryOne } from "../core/db";
 import { ApiError } from "../core/errors";
 import { asyncHandler, created, ok } from "../core/http";
 import { createId } from "../core/store";
+import { hashPassword } from "../core/passwords";
 import { ensureFixedPricingSchema } from "../services/fixed-pricing-schema";
 import { saveTranslations, translationFieldsShape } from "../services/catalog-i18n";
 
@@ -628,7 +629,7 @@ export function adminRouter() {
       await execute(
         `INSERT INTO users (id, email, password_hash, first_name, last_name, phone, locale, is_client_enabled, is_provider_enabled, status)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [userId, payload.email, payload.password, payload.first_name, payload.last_name, payload.phone ?? null, payload.locale, payload.is_client_enabled ? 1 : 0, payload.is_provider_enabled ? 1 : 0, payload.status],
+        [userId, payload.email, await hashPassword(payload.password), payload.first_name, payload.last_name, payload.phone ?? null, payload.locale, payload.is_client_enabled ? 1 : 0, payload.is_provider_enabled ? 1 : 0, payload.status],
       );
       return created(res, await queryOne(`SELECT id, email, first_name, last_name, phone, locale, status, is_client_enabled, is_provider_enabled, email_verified_at, created_at, updated_at FROM users WHERE id = ?`, [userId]));
     }),

@@ -1,6 +1,8 @@
 import "./core/load-env";
 import { ensureAdminAccessSchema } from "./core/admin-access";
 import { createApp } from "./app";
+import { ensurePasswordHashColumn } from "./core/passwords";
+import { assertTokenConfig } from "./core/tokens";
 import { startReminders } from "./services/reminders";
 import { ensureReferralSchema } from "./services/referral";
 import { ensureFixedPricingSchema } from "./services/fixed-pricing-schema";
@@ -24,7 +26,7 @@ function warnMisconfig() {
 
 async function runStartupMigrations(attempt = 1): Promise<void> {
   try {
-    await Promise.all([ensureAdminAccessSchema(), ensureReferralSchema(), ensureFixedPricingSchema(), ensureSubscriptionSchema()]);
+    await Promise.all([ensureAdminAccessSchema(), ensureReferralSchema(), ensureFixedPricingSchema(), ensureSubscriptionSchema(), ensurePasswordHashColumn()]);
     await ensureCatalogI18nSchema();
     console.log("[startup] schema checks done");
   } catch (error) {
@@ -38,6 +40,7 @@ async function runStartupMigrations(attempt = 1): Promise<void> {
 
 async function start() {
   warnMisconfig();
+  assertTokenConfig();
 
   const port = Number(process.env.PORT ?? 3000);
   const app = createApp();

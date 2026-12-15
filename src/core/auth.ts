@@ -3,6 +3,7 @@ import { queryOne } from "./db";
 import { ApiError } from "./errors";
 import { getAdminAccess } from "./admin-access";
 import { User } from "./store";
+import { verifyAccessToken } from "./tokens";
 
 export type AppRole = "user" | "provider" | "admin";
 
@@ -23,11 +24,12 @@ function parseToken(value?: string) {
   }
 
   const [type, token] = value.split(" ");
-  if (type !== "Bearer" || !token?.startsWith("token-")) {
+  if (type !== "Bearer" || !token) {
     return null;
   }
 
-  return token.replace("token-", "");
+  // Only signed, unexpired access tokens are accepted: the user id comes from the verified "sub" claim.
+  return verifyAccessToken(token);
 }
 
 function toBoolean(value: unknown) {
@@ -90,11 +92,8 @@ async function populateRequestUser(req: Request) {
       updated_at: row.updated_at,
     };
 
-    const access = await getAdminAccess({
-      userId: user.id,
-      email: user.email,
-      forceAdminHeader: req.header("x-role") === "admin",
-    });
+    // The role is derived only from the database (admin roles / ADMIN_EMAILS), never from request headers.
+    const access = await getAdminAccess({ userId: user.id, email: user.email });
 
     user.role = computeRole(user, access.isAdmin);
     req.user = user;

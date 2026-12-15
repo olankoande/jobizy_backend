@@ -5,6 +5,8 @@ import { execute, hasColumn, queryOne } from "../core/db";
 import { ApiError } from "../core/errors";
 import { created, ok, asyncHandler } from "../core/http";
 import { createId } from "../core/store";
+import { hashPassword, upgradeLegacyPassword, verifyPassword } from "../core/passwords";
+import { issueSession, verifyRefreshToken } from "../core/tokens";
 import {
   findReferrerByCode,
   getOrCreateReferralCode,
@@ -39,9 +41,9 @@ const profilePatchSchema = z.object({
   avatar_url: z.string().nullable().optional(),
 });
 
-function tokenFor(userId: string) {
-  return `token-${userId}`;
-}
+const refreshSchema = z.object({
+  refresh_token: z.string().min(1),
+});
 
 type GoogleTokenInfo = {
   aud?: string;
@@ -109,7 +111,7 @@ export function authRouter() {
           id, email, password_hash, first_name, last_name, locale,
           is_client_enabled, is_provider_enabled, status
         ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, 'active')`,
-        [userId, payload.email, payload.password, payload.first_name, payload.last_name, payload.locale],
+        [userId, payload.email, await hashPassword(payload.password), payload.first_name, payload.last_name, payload.locale],
       );
       await execute(
         `INSERT INTO notification_preferences (
@@ -128,11 +130,7 @@ export function authRouter() {
         }
       }
 
-      return created(res, {
-        access_token: tokenFor(userId),
-        refresh_token: `refresh-${userId}`,
-        expires: 3600,
-      });
+      return created(res, issueSession(userId));
     }),
   );
 
@@ -156,7 +154,8 @@ export function authRouter() {
         throw new ApiError(401, "GOOGLE_SIGN_IN_REQUIRED", "Use Google sign-in for this account");
       }
 
-      if (!user || (user.password_hash ?? "") !== payload.password) {
+      const check = await verifyPassword(payload.password, user?.password_hash);
+      if (!user || !check.valid) {
         throw new ApiError(401, "UNAUTHENTICATED", "Invalid credentials");
       }
 
@@ -164,11 +163,14 @@ export function authRouter() {
         throw new ApiError(403, "ACCOUNT_SUSPENDED", "Account is suspended");
       }
 
-      return ok(res, {
-        access_token: tokenFor(user.id),
-        refresh_token: `refresh-${user.id}`,
-        expires: 3600,
-      });
+      if (check.needsRehash) {
+        // Legacy account stored in clear text: replace it with a bcrypt hash now that we know the password.
+        await upgradeLegacyPassword(user.id, payload.password).catch((error) => {
+          console.error("[auth] could not upgrade legacy password", error);
+        });
+      }
+
+      return ok(res, issueSession(user.id));
     }),
   );
 
@@ -222,11 +224,7 @@ export function authRouter() {
           ],
         );
 
-        return ok(res, {
-          access_token: tokenFor(existing.id),
-          refresh_token: `refresh-${existing.id}`,
-          expires: 3600,
-        });
+        return ok(res, issueSession(existing.id));
       }
 
       const userId = createId("usr");
@@ -254,19 +252,31 @@ export function authRouter() {
         }
       }
 
-      return created(res, {
-        access_token: tokenFor(userId),
-        refresh_token: `refresh-${userId}`,
-        expires: 3600,
-      });
+      return created(res, issueSession(userId));
     }),
   );
 
-  router.post("/auth/refresh", (_req, res) =>
-    ok(res, {
-      access_token: "token-refresh-user",
-      refresh_token: "refresh-rotated",
-      expires: 3600,
+  router.post(
+    "/auth/refresh",
+    asyncHandler(async (req, res) => {
+      const payload = refreshSchema.parse(req.body ?? {});
+      const userId = verifyRefreshToken(payload.refresh_token);
+      if (!userId) {
+        throw new ApiError(401, "UNAUTHENTICATED", "Invalid or expired refresh token");
+      }
+
+      const user = await queryOne<{ id: string; status: "active" | "suspended" }>(
+        "SELECT id, status FROM users WHERE id = ?",
+        [userId],
+      );
+      if (!user) {
+        throw new ApiError(401, "UNAUTHENTICATED", "Invalid or expired refresh token");
+      }
+      if (user.status === "suspended") {
+        throw new ApiError(403, "ACCOUNT_SUSPENDED", "Account is suspended");
+      }
+
+      return ok(res, issueSession(user.id));
     }),
   );
 

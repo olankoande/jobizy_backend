@@ -167,7 +167,7 @@ export async function ensureAdminAccessSchema() {
   }
 }
 
-export async function getAdminAccess(input: { userId: string; email: string; forceAdminHeader?: boolean }): Promise<AdminAccess> {
+export async function getAdminAccess(input: { userId: string; email: string }): Promise<AdminAccess> {
   const rows = await query<{ code: string; permissions_json: unknown }>(
     `SELECT ar.code, ar.permissions_json
        FROM admin_user_roles aur
@@ -184,7 +184,7 @@ export async function getAdminAccess(input: { userId: string; email: string; for
     .split(",")
     .map((value) => value.trim().toLowerCase())
     .filter(Boolean);
-  const legacyAdmin = envAdminEmails.includes(input.email.toLowerCase()) || input.forceAdminHeader === true;
+  const legacyAdmin = envAdminEmails.includes(input.email.toLowerCase());
 
   if (legacyAdmin && roleCodes.length === 0) {
     return { isAdmin: true, roleCodes: ["super_admin"], permissions: ALL_ADMIN_PERMISSIONS };
