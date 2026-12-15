@@ -19,6 +19,7 @@ import { writeAuditLog } from "../services/request-publication";
 import { getOrCreateStripePriceForPlan, getStripeClient } from "../services/stripe";
 import { ensureFixedPricingSchema } from "../services/fixed-pricing-schema";
 import { clientCancellationRefundBps, refundOrder } from "../services/orders";
+import { localizedColumn, requestLocale } from "../services/catalog-i18n";
 
 const requestCreateSchema = z.object({
   service_id: z.string().min(1),
@@ -479,7 +480,7 @@ export function requestsRouter() {
     "/requests",
     asyncHandler(async (req, res) => {
       const rows = await query<any>(
-        `SELECT r.*, s.name AS service_name, z.name AS zone_name
+        `SELECT r.*, ${await localizedColumn(requestLocale(req), "services", "s", "name", "service_name")}, z.name AS zone_name
            FROM requests r
            JOIN services s ON s.id = r.service_id
            JOIN zones z ON z.id = r.zone_id
@@ -1386,7 +1387,7 @@ export function requestsRouter() {
       const rows = await query<any>(
         `SELECT m.*, r.title AS request_title,
                 ${detailSelect.length > 0 ? detailSelect.join(", ") + "," : ""}
-                s.name AS service_name, z.name AS zone_name,
+                ${await localizedColumn(requestLocale(req), "services", "s", "name", "service_name")}, z.name AS zone_name,
                 cu.first_name AS client_first_name, cu.last_name AS client_last_name,
                 pp.display_name, pp.business_name
            FROM missions m
@@ -1745,13 +1746,14 @@ export function requestsRouter() {
 
   router.get(
     "/plans",
-    asyncHandler(async (_req, res) => {
+    asyncHandler(async (req, res) => {
       const hasPlanBadge = await hasColumn("plans", "badge");
       const hasPlanMaxResponses = await hasColumn("plans", "max_responses");
+      const planName = await localizedColumn(requestLocale(req), "plans", "plans", "name");
       return ok(
         res,
         await query<any>(
-          `SELECT id, code, name,
+          `SELECT id, code, ${planName},
                   ${hasPlanBadge ? "badge" : "NULL AS badge"},
                   ${hasPlanMaxResponses ? "max_responses" : "response_limit AS max_responses"},
                   response_limit, priority_level, price_cents, currency, billing_interval, status
