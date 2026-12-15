@@ -17,6 +17,8 @@ import {
 import { completeReferralOnFirstPublish } from "../services/referral";
 import { writeAuditLog } from "../services/request-publication";
 import { getOrCreateStripePriceForPlan, getStripeClient } from "../services/stripe";
+import { ensureFixedPricingSchema } from "../services/fixed-pricing-schema";
+import { clientCancellationRefundBps, refundOrder } from "../services/orders";
 
 const requestCreateSchema = z.object({
   service_id: z.string().min(1),
@@ -906,8 +908,10 @@ export function requestsRouter() {
   router.post(
     "/requests/:id/cancel",
     asyncHandler(async (req, res) => {
+      await ensureFixedPricingSchema();
       const requestRow = await ensureOwnRequest(req.user!.id, String(req.params.id));
-      if (!["published", "in_discussion"].includes(requestRow.status)) {
+      const cancellableStatuses = requestRow.pricing_mode === "fixed" ? ["payment_pending", "published", "in_discussion"] : ["published", "in_discussion"];
+      if (!cancellableStatuses.includes(requestRow.status)) {
         throw new ApiError(400, "REQUEST_NOT_CANCELLABLE", "Seules les demandes publiees peuvent etre annulees.");
       }
       const payload = cancelSchema.parse(req.body);
@@ -957,6 +961,11 @@ export function requestsRouter() {
           req.ip ?? null,
         );
       });
+
+      // Commande à prix fixe annulée avant le choix d'un prestataire : remboursement intégral.
+      if (requestRow.pricing_mode === "fixed" && requestRow.status !== "payment_pending") {
+        await refundOrder(requestRow.id, 10_000, "commande annulee par le client", req.user!.id);
+      }
 
       // Emails envoyés hors transaction
       for (const providerId of notifyProviderIds) {
@@ -1256,6 +1265,7 @@ export function requestsRouter() {
   router.post(
     "/requests/:id/award",
     asyncHandler(async (req, res) => {
+      await ensureFixedPricingSchema();
       const requestRow = await ensureOwnRequest(req.user!.id, String(req.params.id));
       const payload = awardSchema.parse(req.body);
       const quote = await queryOne<any>(`SELECT * FROM quotes WHERE id = ? AND request_id = ?`, [payload.quote_id, requestRow.id]);
@@ -1311,6 +1321,23 @@ export function requestsRouter() {
           `INSERT INTO missions (${missionColumns.join(", ")}) VALUES (${missionColumns.map(() => "?").join(", ")})`,
           missionValues,
         );
+        if (requestRow.pricing_mode === "fixed") {
+          // Commande à prix fixe : le montant convenu, la commission et le versement sont figés sur la mission.
+          await connection.execute(
+            `UPDATE missions
+                SET agreed_price_cents = ?, commission_rate_bps = ?, commission_cents = ?,
+                    provider_payout_cents = ?, payout_status = 'pending', indicative_price_cents = ?
+              WHERE id = ?`,
+            [
+              requestRow.total_cents ?? null,
+              requestRow.commission_rate_bps ?? null,
+              requestRow.commission_cents ?? null,
+              requestRow.provider_payout_cents ?? null,
+              requestRow.total_cents ?? null,
+              missionId,
+            ],
+          );
+        }
 
         const conversation = await getOrCreateConversation(connection, {
           requestId: requestRow.id,
@@ -1493,6 +1520,20 @@ export function requestsRouter() {
       assignments.push(`updated_at = NOW()`);
 
       await execute(`UPDATE missions SET ${assignments.join(", ")} WHERE id = ?`, [...params, mission.id]);
+
+      await ensureFixedPricingSchema();
+      const missionRequest = await queryOne<any>(`SELECT * FROM requests WHERE id = ?`, [mission.request_id]);
+      if (missionRequest?.pricing_mode === "fixed") {
+        // Annulation par le prestataire : remboursement intégral. Par le client : selon le délai réglé.
+        const refundBps = isClient ? await clientCancellationRefundBps(missionRequest) : 10_000;
+        await refundOrder(missionRequest.id, refundBps, isClient ? "annulation par le client" : "annulation par le prestataire", req.user!.id);
+        const retainedShare = (10_000 - refundBps) / 10_000;
+        const payout = Math.round(Number(mission.provider_payout_cents ?? 0) * retainedShare);
+        await execute(
+          `UPDATE missions SET provider_payout_cents = ?, payout_status = ? WHERE id = ?`,
+          [payout, payout > 0 ? "pending" : "cancelled", mission.id],
+        );
+      }
 
       await writeAuditLog(
         null,

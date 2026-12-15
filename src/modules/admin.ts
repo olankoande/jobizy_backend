@@ -5,6 +5,7 @@ import { execute, hasColumn, query, queryOne } from "../core/db";
 import { ApiError } from "../core/errors";
 import { asyncHandler, created, ok } from "../core/http";
 import { createId } from "../core/store";
+import { ensureFixedPricingSchema } from "../services/fixed-pricing-schema";
 
 const platformSettingsPatchSchema = z.object({
   currency: z.string().min(1).max(10).optional(),
@@ -27,6 +28,7 @@ const categoryCreateSchema = z.object({
   marketing_subtitle: z.string().nullable().optional(),
   status: z.enum(["active", "inactive"]).default("active"),
   sort_order: z.number().int().min(0).default(0),
+  commission_bps_override: z.number().int().min(0).max(10000).nullable().optional(),
 });
 
 const categoryPatchSchema = categoryCreateSchema.partial();
@@ -104,6 +106,11 @@ const serviceCreateSchema = z.object({
   base_publication_price_cents: z.number().int().min(0).nullable().optional(),
   status: z.enum(["active", "inactive"]).default("active"),
   sort_order: z.number().int().min(0).default(0),
+  pricing_mode: z.enum(["quote", "fixed"]).optional(),
+  travel_fee_cents: z.number().int().min(0).nullable().optional(),
+  requires_license: z.boolean().optional(),
+  urgent_allowed: z.boolean().optional(),
+  pricing_note: z.string().nullable().optional(),
 });
 
 const servicePatchSchema = serviceCreateSchema.partial();
@@ -534,11 +541,12 @@ export function adminRouter() {
     "/admin/categories",
     requirePermission("platform.view"),
     asyncHandler(async (_req, res) => {
+      await ensureFixedPricingSchema();
       const hasIcon = await hasColumn("categories", "icon");
       return ok(
         res,
         await query(
-          `SELECT id, name, slug, description, image_url, ${hasIcon ? "icon" : "NULL AS icon"}, marketing_title, marketing_subtitle, status, sort_order, created_at, updated_at
+          `SELECT id, name, slug, description, image_url, ${hasIcon ? "icon" : "NULL AS icon"}, marketing_title, marketing_subtitle, status, sort_order, commission_bps_override, created_at, updated_at
              FROM categories
             ORDER BY sort_order ASC, name ASC`,
         ),
@@ -550,6 +558,7 @@ export function adminRouter() {
     "/admin/categories",
     requirePermission("platform.edit"),
     asyncHandler(async (req, res) => {
+      await ensureFixedPricingSchema();
       const payload = categoryCreateSchema.parse(req.body);
       const hasIcon = await hasColumn("categories", "icon");
       const categoryId = createId("cat");
@@ -559,12 +568,15 @@ export function adminRouter() {
         columns.push("icon");
         values.push(payload.icon ?? null);
       }
+      await ensureFixedPricingSchema();
+      columns.push("commission_bps_override");
+      values.push(payload.commission_bps_override ?? null);
       await execute(
         `INSERT INTO categories (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
         values,
       );
       const hasIconSelect = await hasColumn("categories", "icon");
-      return created(res, await queryOne(`SELECT id, name, slug, description, image_url, ${hasIconSelect ? "icon" : "NULL AS icon"}, marketing_title, marketing_subtitle, status, sort_order, created_at, updated_at FROM categories WHERE id = ?`, [categoryId]));
+      return created(res, await queryOne(`SELECT id, name, slug, description, image_url, ${hasIconSelect ? "icon" : "NULL AS icon"}, marketing_title, marketing_subtitle, status, sort_order, commission_bps_override, created_at, updated_at FROM categories WHERE id = ?`, [categoryId]));
     }),
   );
 
@@ -587,10 +599,12 @@ export function adminRouter() {
         ...(payload.marketing_subtitle !== undefined ? { marketing_subtitle: payload.marketing_subtitle } : {}),
         ...(payload.status !== undefined ? { status: payload.status } : {}),
         ...(payload.sort_order !== undefined ? { sort_order: payload.sort_order } : {}),
+        ...(payload.commission_bps_override !== undefined ? { commission_bps_override: payload.commission_bps_override } : {}),
       };
+      await ensureFixedPricingSchema();
       await applyPatch("categories", categoryId, updatePayload);
       const hasIconSelect = await hasColumn("categories", "icon");
-      return ok(res, await queryOne(`SELECT id, name, slug, description, image_url, ${hasIconSelect ? "icon" : "NULL AS icon"}, marketing_title, marketing_subtitle, status, sort_order, created_at, updated_at FROM categories WHERE id = ?`, [categoryId]));
+      return ok(res, await queryOne(`SELECT id, name, slug, description, image_url, ${hasIconSelect ? "icon" : "NULL AS icon"}, marketing_title, marketing_subtitle, status, sort_order, commission_bps_override, created_at, updated_at FROM categories WHERE id = ?`, [categoryId]));
     }),
   );
 
@@ -670,6 +684,7 @@ export function adminRouter() {
     "/admin/services",
     requirePermission("platform.view"),
     asyncHandler(async (req, res) => {
+      await ensureFixedPricingSchema();
       const whereParts: string[] = [];
       const params: unknown[] = [];
       if (typeof req.query.category_id === "string" && req.query.category_id) {
@@ -684,7 +699,8 @@ export function adminRouter() {
 
       const baseSql =
         withWhere(
-          `SELECT s.*, c.name AS category_name
+          `SELECT s.*, c.name AS category_name,
+                  (SELECT COUNT(*) FROM service_items si WHERE si.service_id = s.id) AS items_count
              FROM services s
              JOIN categories c ON c.id = s.category_id`,
           whereParts,
@@ -704,10 +720,13 @@ export function adminRouter() {
       const category = await queryOne<any>(`SELECT id FROM categories WHERE id = ?`, [payload.category_id]);
       if (!category) throw new ApiError(400, "CATEGORY_NOT_FOUND", "Categorie introuvable.");
       const serviceId = createId("svc");
+      await ensureFixedPricingSchema();
       await execute(
-        `INSERT INTO services (id, category_id, name, slug, description, image_url, marketing_title, price_label, base_publication_price_cents, status, sort_order)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [serviceId, payload.category_id, payload.name, payload.slug, payload.description ?? null, payload.image_url ?? null, payload.marketing_title ?? null, payload.price_label ?? null, payload.base_publication_price_cents ?? null, payload.status, payload.sort_order],
+        `INSERT INTO services (id, category_id, name, slug, description, image_url, marketing_title, price_label, base_publication_price_cents, status, sort_order,
+                               pricing_mode, travel_fee_cents, requires_license, urgent_allowed, pricing_note)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [serviceId, payload.category_id, payload.name, payload.slug, payload.description ?? null, payload.image_url ?? null, payload.marketing_title ?? null, payload.price_label ?? null, payload.base_publication_price_cents ?? null, payload.status, payload.sort_order,
+         payload.pricing_mode ?? "quote", payload.travel_fee_cents ?? null, payload.requires_license ? 1 : 0, payload.urgent_allowed === false ? 0 : 1, payload.pricing_note ?? null],
       );
       return created(res, await queryOne(`SELECT s.*, c.name AS category_name FROM services s JOIN categories c ON c.id = s.category_id WHERE s.id = ?`, [serviceId]));
     }),
@@ -736,7 +755,13 @@ export function adminRouter() {
         ...(payload.base_publication_price_cents !== undefined ? { base_publication_price_cents: payload.base_publication_price_cents } : {}),
         ...(payload.status !== undefined ? { status: payload.status } : {}),
         ...(payload.sort_order !== undefined ? { sort_order: payload.sort_order } : {}),
+        ...(payload.pricing_mode !== undefined ? { pricing_mode: payload.pricing_mode } : {}),
+        ...(payload.travel_fee_cents !== undefined ? { travel_fee_cents: payload.travel_fee_cents } : {}),
+        ...(payload.requires_license !== undefined ? { requires_license: payload.requires_license ? 1 : 0 } : {}),
+        ...(payload.urgent_allowed !== undefined ? { urgent_allowed: payload.urgent_allowed ? 1 : 0 } : {}),
+        ...(payload.pricing_note !== undefined ? { pricing_note: payload.pricing_note } : {}),
       };
+      await ensureFixedPricingSchema();
       await applyPatch("services", serviceId, updatePayload);
       return ok(res, await queryOne(`SELECT s.*, c.name AS category_name FROM services s JOIN categories c ON c.id = s.category_id WHERE s.id = ?`, [serviceId]));
     }),
