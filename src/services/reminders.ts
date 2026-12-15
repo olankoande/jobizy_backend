@@ -9,6 +9,7 @@
 
 import { query } from "../core/db";
 import { sendEventEmail } from "./email";
+import { runFixedOrderJobs } from "./orders";
 
 const INTERVAL_MS = 60 * 60 * 1000; // every hour
 
@@ -126,6 +127,7 @@ async function runAllReminders() {
     await remindClientsUnreadQuotes();
     await remindClientsNoDecision5Days();
     await remindClientsExpiringRequests();
+    await runFixedOrderJobs();
   } catch (err) {
     console.error("Reminders job error:", err);
   }

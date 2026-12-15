@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { finalizeOrderPayment } from "../services/orders";
 import Stripe from "stripe";
 import { queryOne, withTransaction } from "../core/db";
 import { ApiError } from "../core/errors";
@@ -136,6 +137,12 @@ async function handlePaymentIntentSucceeded(paymentIntent: Stripe.PaymentIntent)
   );
 
   if (!payment) {
+    return;
+  }
+
+  // Commande à prix fixe : traitement dédié (taxes Stripe, publication, envoi aux prestataires).
+  if (payment.payment_type === "service_order") {
+    await finalizeOrderPayment(payment.id);
     return;
   }
 

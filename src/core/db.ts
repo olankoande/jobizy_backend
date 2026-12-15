@@ -87,4 +87,8 @@ export async function hasColumn(table: string, column: string) {
   return exists;
 }
 
+export function clearColumnCache() {
+  columnPresenceCache.clear();
+}
+
 export { pool };

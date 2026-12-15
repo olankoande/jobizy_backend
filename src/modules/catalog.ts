@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { hasColumn, query, queryOne } from "../core/db";
 import { ok } from "../core/http";
+import { ensureFixedPricingSchema } from "../services/fixed-pricing-schema";
 
 function parseLocales(value: unknown) {
   if (Array.isArray(value)) return value;
@@ -61,11 +62,18 @@ export function catalogRouter() {
   });
 
   router.get("/services", async (req, res) => {
+    await ensureFixedPricingSchema().catch(() => undefined);
+    const hasPricingMode = await hasColumn("services", "pricing_mode");
     const hasIndicativePriceLabel = await hasColumn("services", "indicative_price_label");
     const categoryId = req.query.category_id?.toString();
     const sql =
       `SELECT id, category_id, name, slug, description, image_url, marketing_title, price_label,
-              ${hasIndicativePriceLabel ? "indicative_price_label" : "price_label AS indicative_price_label"}, status, base_publication_price_cents, sort_order
+              ${hasIndicativePriceLabel ? "indicative_price_label" : "price_label AS indicative_price_label"}, status, base_publication_price_cents, sort_order,
+              ${hasPricingMode
+                ? `pricing_mode, pricing_note,
+              (SELECT MIN(si.unit_price_cents) FROM service_items si WHERE si.service_id = services.id AND si.status = 'active') AS from_price_cents,
+              (SELECT COUNT(*) FROM service_items si WHERE si.service_id = services.id AND si.status = 'active') AS items_count`
+                : "'quote' AS pricing_mode, NULL AS pricing_note, NULL AS from_price_cents, 0 AS items_count"}
          FROM services
         WHERE status = 'active'` + (categoryId ? " AND category_id = ?" : "") + " ORDER BY sort_order, name";
     return ok(res, await query(sql, categoryId ? [categoryId] : []));

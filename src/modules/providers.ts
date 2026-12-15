@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { ensureFixedPricingSchema } from "../services/fixed-pricing-schema";
 import { z } from "zod";
 import { authRequired } from "../core/auth";
 import { execute, hasTable, query, queryOne } from "../core/db";
@@ -278,10 +279,13 @@ export function providersRouter() {
     "/provider-profiles/me/matching-requests",
     authRequired,
     asyncHandler(async (req, res) => {
+      await ensureFixedPricingSchema();
       const profile = await getMyProviderProfile(req.user!.id);
+      const licenseRow = await queryOne<{ license_verified: number }>(`SELECT license_verified FROM provider_profiles WHERE id = ?`, [profile.id]);
       const rows = await query<any>(
         `SELECT DISTINCT r.id, r.title, r.description, r.desired_date, r.urgency, r.status,
                 r.budget_min_cents, r.budget_max_cents, r.work_mode,
+                r.pricing_mode, r.provider_payout_cents, r.selection_deadline_at,
                 r.time_window_start, r.time_window_end, r.updated_at, r.created_at,
                 r.service_id, s.name AS service_name, s.category_id,
                 z.name AS zone_name, c.icon AS category_icon,
@@ -299,6 +303,8 @@ export function providersRouter() {
              AND q.provider_profile_id = ?
           WHERE r.status IN ('published', 'in_discussion')
             AND r.client_user_id != ?
+            AND (s.requires_license = 0 OR ? = 1)
+            AND (r.pricing_mode <> 'fixed' OR r.selection_deadline_at IS NULL OR r.selection_deadline_at > NOW())
             AND (
               r.desired_date IS NULL
               OR EXISTS (
@@ -309,9 +315,25 @@ export function providersRouter() {
               )
             )
           ORDER BY r.updated_at DESC`,
-        [profile.id, profile.id, profile.id, req.user!.id, profile.id],
+        [profile.id, profile.id, profile.id, req.user!.id, Number(licenseRow?.license_verified ?? 0), profile.id],
       );
-      return ok(res, rows.map((row: any) => ({ ...row, already_quoted: Boolean(row.already_quoted) })));
+      const fixedIds = rows.filter((row: any) => row.pricing_mode === "fixed").map((row: any) => row.id);
+      const itemRows = fixedIds.length
+        ? await query<any>(
+            `SELECT request_id, name_snapshot AS name, unit_label_snapshot AS unit_label, quantity
+               FROM request_items WHERE request_id IN (${fixedIds.map(() => "?").join(", ")})
+              ORDER BY created_at ASC`,
+            fixedIds,
+          )
+        : [];
+      return ok(
+        res,
+        rows.map((row: any) => ({
+          ...row,
+          already_quoted: Boolean(row.already_quoted),
+          items: row.pricing_mode === "fixed" ? itemRows.filter((item: any) => item.request_id === row.id) : [],
+        })),
+      );
     }),
   );
 

@@ -8,7 +8,8 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/src/index.js",
     "export:contract": "tsx scripts/export-api-contract.ts",
-    "seed:scenarios": "node scripts/seed-scenarios.mjs"
+    "seed:scenarios": "node scripts/seed-scenarios.mjs",
+    "seed:fixed-catalog": "node scripts/seed-fixed-catalog.mjs"
   },
   "dependencies": {
     "@types/web-push": "^3.6.4",

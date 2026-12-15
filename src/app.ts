@@ -9,9 +9,11 @@ import { pingDatabase } from "./core/db";
 import { errorMiddleware } from "./core/http";
 import { openApiSpec } from "./docs/openapi";
 import { adminRouter } from "./modules/admin";
+import { adminFixedPricingRouter } from "./modules/admin-fixed-pricing";
 import { authRouter } from "./modules/auth";
 import { billingRouter } from "./modules/billing";
 import { catalogRouter } from "./modules/catalog";
+import { ordersRouter } from "./modules/orders";
 import { providersRouter } from "./modules/providers";
 import { referralsRouter } from "./modules/referrals";
 import { requestsRouter } from "./modules/requests";
@@ -82,10 +84,12 @@ export function createApp() {
   app.use("/api/v1", authRouter());
   app.use("/api/v1", catalogRouter());
   app.use("/api/v1", providersRouter());
+  app.use("/api/v1", ordersRouter());
   app.use("/api/v1", requestsRouter());
   app.use("/api/v1", billingRouter());
   app.use("/api/v1", referralsRouter());
   app.use("/api/v1", webhooksRouter());
+  app.use("/api/v1", adminFixedPricingRouter());
   app.use("/api/v1", adminRouter());
 
   app.use(errorMiddleware);
