@@ -18,6 +18,8 @@ import { completeReferralOnFirstPublish } from "../services/referral";
 import { writeAuditLog } from "../services/request-publication";
 import { getOrCreateStripePriceForPlan, getStripeClient } from "../services/stripe";
 import { ensureFixedPricingSchema } from "../services/fixed-pricing-schema";
+import { ensureSubscriptionSchema } from "../services/subscription-schema";
+import { reconcileProviderSubscriptions } from "./webhooks";
 import { clientCancellationRefundBps, refundOrder } from "../services/orders";
 import { localizedColumn, requestLocale } from "../services/catalog-i18n";
 
@@ -1772,6 +1774,14 @@ export function requestsRouter() {
       const hasPlanMaxResponses = await hasColumn("plans", "max_responses");
       const providerProfile = await queryOne<any>(`SELECT id FROM provider_profiles WHERE user_id = ?`, [req.user!.id]);
       if (!providerProfile) return ok(res, []);
+      if (process.env.STRIPE_SECRET_KEY) {
+        try {
+          await ensureSubscriptionSchema();
+          await reconcileProviderSubscriptions(providerProfile.id);
+        } catch (error) {
+          console.error("[stripe] subscription reconcile skipped", error);
+        }
+      }
       const rows = await query<any>(
         `SELECT s.*, p.code AS plan_code, p.name AS plan_name,
                 ${hasPlanBadge ? "p.badge" : "NULL AS badge"},
@@ -1882,6 +1892,11 @@ export function requestsRouter() {
 
       // Le plan actuel reste actif tant que le paiement n'est pas confirme : il est remplace par le webhook Stripe.
       // 'inactive' = paiement en attente ('draft' n'existe pas dans la colonne status et faisait echouer la souscription).
+      await ensureSubscriptionSchema();
+      // Un paiement precedent confirme cote Stripe mais pas encore recu par webhook ne doit pas etre perdu.
+      await reconcileProviderSubscriptions(providerProfile.id).catch((error) =>
+        console.error("[stripe] subscription reconcile skipped", error),
+      );
       await execute(
         `DELETE FROM subscriptions WHERE provider_profile_id = ? AND status = 'inactive' AND stripe_subscription_id IS NULL`,
         [providerProfile.id],
@@ -1914,6 +1929,8 @@ export function requestsRouter() {
           },
         },
       });
+
+      await execute(`UPDATE subscriptions SET stripe_checkout_session_id = ? WHERE id = ?`, [session.id, subscriptionId]);
 
       return ok(res, { subscription: null, checkout_url: session.url });
     }),
