@@ -6,6 +6,7 @@ import { ApiError } from "../core/errors";
 import { asyncHandler, created, ok } from "../core/http";
 import { createId } from "../core/store";
 import { ensureFixedPricingSchema } from "../services/fixed-pricing-schema";
+import { saveTranslations, translationFieldsShape } from "../services/catalog-i18n";
 
 const platformSettingsPatchSchema = z.object({
   currency: z.string().min(1).max(10).optional(),
@@ -29,6 +30,7 @@ const categoryCreateSchema = z.object({
   status: z.enum(["active", "inactive"]).default("active"),
   sort_order: z.number().int().min(0).default(0),
   commission_bps_override: z.number().int().min(0).max(10000).nullable().optional(),
+  ...translationFieldsShape("categories"),
 });
 
 const categoryPatchSchema = categoryCreateSchema.partial();
@@ -62,6 +64,7 @@ const disputePatchSchema = z.object({
 });
 
 const planCreateSchema = z.object({
+  ...translationFieldsShape("plans"),
   code: z.string().min(1),
   name: z.string().min(1),
   badge: z.string().nullable().optional(),
@@ -111,11 +114,13 @@ const serviceCreateSchema = z.object({
   requires_license: z.boolean().optional(),
   urgent_allowed: z.boolean().optional(),
   pricing_note: z.string().nullable().optional(),
+  ...translationFieldsShape("services"),
 });
 
 const servicePatchSchema = serviceCreateSchema.partial();
 
 const planPatchSchema = z.object({
+  ...translationFieldsShape("plans"),
   code: z.string().min(1).optional(),
   name: z.string().min(1).optional(),
   badge: z.string().nullable().optional(),
@@ -505,6 +510,7 @@ export function adminRouter() {
          VALUES (${columns.map(() => "?").join(", ")})`,
         values,
       );
+      await saveTranslations("plans", planId, payload);
       return created(res, await queryOne(`SELECT * FROM plans WHERE id = ?`, [planId]));
     }),
   );
@@ -533,6 +539,7 @@ export function adminRouter() {
       };
 
       await applyPatch("plans", planId, updatePayload);
+      await saveTranslations("plans", planId, payload);
       return ok(res, await queryOne(`SELECT * FROM plans WHERE id = ?`, [planId]));
     }),
   );
@@ -546,7 +553,7 @@ export function adminRouter() {
       return ok(
         res,
         await query(
-          `SELECT id, name, slug, description, image_url, ${hasIcon ? "icon" : "NULL AS icon"}, marketing_title, marketing_subtitle, status, sort_order, commission_bps_override, created_at, updated_at
+          `SELECT *, ${hasIcon ? "icon" : "NULL AS icon"}
              FROM categories
             ORDER BY sort_order ASC, name ASC`,
         ),
@@ -575,8 +582,9 @@ export function adminRouter() {
         `INSERT INTO categories (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
         values,
       );
+      await saveTranslations("categories", categoryId, payload);
       const hasIconSelect = await hasColumn("categories", "icon");
-      return created(res, await queryOne(`SELECT id, name, slug, description, image_url, ${hasIconSelect ? "icon" : "NULL AS icon"}, marketing_title, marketing_subtitle, status, sort_order, commission_bps_override, created_at, updated_at FROM categories WHERE id = ?`, [categoryId]));
+      return created(res, await queryOne(`SELECT *, ${hasIconSelect ? "icon" : "NULL AS icon"} FROM categories WHERE id = ?`, [categoryId]));
     }),
   );
 
@@ -603,8 +611,9 @@ export function adminRouter() {
       };
       await ensureFixedPricingSchema();
       await applyPatch("categories", categoryId, updatePayload);
+      await saveTranslations("categories", categoryId, payload);
       const hasIconSelect = await hasColumn("categories", "icon");
-      return ok(res, await queryOne(`SELECT id, name, slug, description, image_url, ${hasIconSelect ? "icon" : "NULL AS icon"}, marketing_title, marketing_subtitle, status, sort_order, commission_bps_override, created_at, updated_at FROM categories WHERE id = ?`, [categoryId]));
+      return ok(res, await queryOne(`SELECT *, ${hasIconSelect ? "icon" : "NULL AS icon"} FROM categories WHERE id = ?`, [categoryId]));
     }),
   );
 
@@ -728,6 +737,7 @@ export function adminRouter() {
         [serviceId, payload.category_id, payload.name, payload.slug, payload.description ?? null, payload.image_url ?? null, payload.marketing_title ?? null, payload.price_label ?? null, payload.base_publication_price_cents ?? null, payload.status, payload.sort_order,
          payload.pricing_mode ?? "quote", payload.travel_fee_cents ?? null, payload.requires_license ? 1 : 0, payload.urgent_allowed === false ? 0 : 1, payload.pricing_note ?? null],
       );
+      await saveTranslations("services", serviceId, payload);
       return created(res, await queryOne(`SELECT s.*, c.name AS category_name FROM services s JOIN categories c ON c.id = s.category_id WHERE s.id = ?`, [serviceId]));
     }),
   );
@@ -763,6 +773,7 @@ export function adminRouter() {
       };
       await ensureFixedPricingSchema();
       await applyPatch("services", serviceId, updatePayload);
+      await saveTranslations("services", serviceId, payload);
       return ok(res, await queryOne(`SELECT s.*, c.name AS category_name FROM services s JOIN categories c ON c.id = s.category_id WHERE s.id = ?`, [serviceId]));
     }),
   );

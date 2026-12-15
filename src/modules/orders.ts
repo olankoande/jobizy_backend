@@ -7,6 +7,7 @@ import { asyncHandler, created, ok } from "../core/http";
 import { createId } from "../core/store";
 import { sendEventEmail } from "../services/email";
 import { ensureFixedPricingSchema } from "../services/fixed-pricing-schema";
+import { localizedColumn, localizedColumns, requestLocale } from "../services/catalog-i18n";
 import { finalizeOrderPayment, notifyUser } from "../services/orders";
 import { computeOrderPrice, getPricingSettings } from "../services/pricing";
 import { getStripeClient } from "../services/stripe";
@@ -78,16 +79,20 @@ export function ordersRouter() {
     asyncHandler(async (req, res) => {
       await ensureFixedPricingSchema();
       const serviceId = String(req.params.id);
+      const locale = requestLocale(req);
+      const serviceTexts = await localizedColumns(locale, "services", "s", ["name", "description", "pricing_note"]);
+      const categoryName = await localizedColumn(locale, "categories", "c", "name", "category_name");
+      const itemTexts = await localizedColumns(locale, "service_items", "service_items", ["name", "description", "unit_label"]);
       const service = await queryOne<any>(
-        `SELECT s.id, s.name, s.slug, s.description, s.image_url, s.category_id, s.pricing_mode, s.pricing_note,
-                s.urgent_allowed, s.requires_license, c.name AS category_name, c.icon AS category_icon
+        `SELECT s.id, s.slug, s.image_url, s.category_id, s.pricing_mode, ${serviceTexts},
+                s.urgent_allowed, s.requires_license, ${categoryName}, c.icon AS category_icon
            FROM services s JOIN categories c ON c.id = s.category_id
           WHERE (s.id = ? OR s.slug = ?) AND s.status = 'active'`,
         [serviceId, serviceId],
       );
       if (!service) throw new ApiError(404, "SERVICE_NOT_FOUND", "Service introuvable.");
       const items = await query<any>(
-        `SELECT id, name, slug, description, image_url, unit_label, unit_price_cents, min_quantity, max_quantity, quantity_step, sort_order
+        `SELECT id, slug, image_url, ${itemTexts}, unit_price_cents, min_quantity, max_quantity, quantity_step, sort_order
            FROM service_items
           WHERE service_id = ? AND status = 'active'
           ORDER BY sort_order ASC, name ASC`,
@@ -115,7 +120,7 @@ export function ordersRouter() {
     "/orders/preview",
     asyncHandler(async (req, res) => {
       const payload = previewSchema.parse(req.body);
-      const price = await computeOrderPrice(payload);
+      const price = await computeOrderPrice(payload, requestLocale(req));
       const { commission_cents, commission_rate_bps, travel_margin_cents, provider_payout_cents, ...clientView } = price;
       void commission_cents; void commission_rate_bps; void travel_margin_cents; void provider_payout_cents;
       return ok(res, clientView);
@@ -280,7 +285,7 @@ export function ordersRouter() {
     asyncHandler(async (req, res) => {
       await ensureFixedPricingSchema();
       const requestRow = await queryOne<any>(
-        `SELECT r.*, s.name AS service_name, z.name AS zone_name
+        `SELECT r.*, ${await localizedColumn(requestLocale(req), "services", "s", "name", "service_name")}, z.name AS zone_name
            FROM requests r JOIN services s ON s.id = r.service_id JOIN zones z ON z.id = r.zone_id
           WHERE r.id = ?`,
         [String(req.params.id)],

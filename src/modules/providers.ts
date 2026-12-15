@@ -6,6 +6,7 @@ import { execute, hasTable, query, queryOne } from "../core/db";
 import { ApiError } from "../core/errors";
 import { asyncHandler, created, ok } from "../core/http";
 import { Availability, createId, ProviderProfile } from "../core/store";
+import { localizedColumn, requestLocale } from "../services/catalog-i18n";
 
 const optionalNullableUrl = z.preprocess(
   (value) => (typeof value === "string" && value.trim() === "" ? null : value),
@@ -137,7 +138,7 @@ export function providersRouter() {
     asyncHandler(async (req, res) => {
       const profile = await getMyProviderProfile(req.user!.id);
       const rows = await query<{ id: string; provider_profile_id: string; service_id: string; service_name: string; status: string; created_at: string }>(
-        `SELECT ps.id, ps.provider_profile_id, ps.service_id, s.name AS service_name, ps.status, ps.created_at
+        `SELECT ps.id, ps.provider_profile_id, ps.service_id, ${await localizedColumn(requestLocale(req), "services", "s", "name", "service_name")}, ps.status, ps.created_at
            FROM provider_services ps
            JOIN services s ON s.id = ps.service_id
           WHERE ps.provider_profile_id = ?
@@ -287,7 +288,7 @@ export function providersRouter() {
                 r.budget_min_cents, r.budget_max_cents, r.work_mode,
                 r.pricing_mode, r.provider_payout_cents, r.selection_deadline_at,
                 r.time_window_start, r.time_window_end, r.updated_at, r.created_at,
-                r.service_id, s.name AS service_name, s.category_id,
+                r.service_id, ${await localizedColumn(requestLocale(req), "services", "s", "name", "service_name")}, s.category_id,
                 z.name AS zone_name, c.icon AS category_icon,
                 CASE WHEN q.id IS NOT NULL THEN 1 ELSE 0 END AS already_quoted
            FROM requests r
@@ -345,7 +346,7 @@ export function providersRouter() {
 
       const [myServices, myZones, myAvailabilities] = await Promise.all([
         query<any>(
-          `SELECT ps.service_id, s.name AS service_name, ps.status
+          `SELECT ps.service_id, ${await localizedColumn(requestLocale(req), "services", "s", "name", "service_name")}, ps.status
              FROM provider_services ps
              JOIN services s ON s.id = ps.service_id
             WHERE ps.provider_profile_id = ?`,
@@ -368,7 +369,7 @@ export function providersRouter() {
 
       const publishedRequests = await query<any>(
         `SELECT r.id, r.title, r.status, r.desired_date, r.client_user_id,
-                r.service_id, s.name AS service_name,
+                r.service_id, ${await localizedColumn(requestLocale(req), "services", "s", "name", "service_name")},
                 r.zone_id, z.name AS zone_name
            FROM requests r
            JOIN services s ON s.id = r.service_id

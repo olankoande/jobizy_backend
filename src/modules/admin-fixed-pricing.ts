@@ -13,6 +13,7 @@ import { ensureFixedPricingSchema } from "../services/fixed-pricing-schema";
 import { refundOrder, transferMissionPayout } from "../services/orders";
 import { getPricingSettings, PRICING_INTEGER_FIELDS } from "../services/pricing";
 import { writeAuditLog } from "../services/request-publication";
+import { saveTranslations, translationFieldsShape } from "../services/catalog-i18n";
 
 const itemSchema = z.object({
   name: z.string().min(1).max(255),
@@ -26,6 +27,7 @@ const itemSchema = z.object({
   quantity_step: z.number().int().min(1).default(1),
   status: z.enum(["active", "inactive"]).default("active"),
   sort_order: z.number().int().default(0),
+  ...translationFieldsShape("service_items"),
 });
 const itemPatchSchema = itemSchema.partial();
 
@@ -97,6 +99,7 @@ export function adminFixedPricingRouter() {
         [id, serviceId, payload.name, slug, payload.description ?? null, payload.image_url ?? null, payload.unit_label,
          payload.unit_price_cents, payload.min_quantity, payload.max_quantity ?? null, payload.quantity_step, payload.status, payload.sort_order],
       );
+      await saveTranslations("service_items", id, payload);
       await writeAuditLog(null, req.user!.id, "service_item", id, "created", payload as Record<string, unknown>, req.ip ?? null);
       return created(res, await queryOne(`SELECT * FROM service_items WHERE id = ?`, [id]));
     }),
@@ -111,7 +114,8 @@ export function adminFixedPricingRouter() {
       const existing = await queryOne<any>(`SELECT * FROM service_items WHERE id = ?`, [id]);
       if (!existing) throw new ApiError(404, "SERVICE_ITEM_NOT_FOUND", "Prestation introuvable.");
       const payload = itemPatchSchema.parse(req.body);
-      const entries = Object.entries(payload).filter(([, value]) => value !== undefined);
+      await saveTranslations("service_items", id, payload);
+      const entries = Object.entries(payload).filter(([key, value]) => value !== undefined && !key.endsWith("_en"));
       if (entries.length > 0) {
         await execute(
           `UPDATE service_items SET ${entries.map(([key]) => `${key} = ?`).join(", ")}, updated_at = NOW() WHERE id = ?`,

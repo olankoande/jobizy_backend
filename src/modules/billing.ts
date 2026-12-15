@@ -8,6 +8,7 @@ import { createId } from "../core/store";
 import { sendEventEmail } from "../services/email";
 import { createInAppNotification, writeAuditLog } from "../services/request-publication";
 import { getOrCreateStripePriceForPlan, getStripeClient } from "../services/stripe";
+import { localizedColumn, requestLocale } from "../services/catalog-i18n";
 
 const cancelSchema = z.object({
   cancellation_reason: z.string().max(100).nullable().optional(),
@@ -20,9 +21,10 @@ export function billingRouter() {
   // ── GET /plans ────────────────────────────────────────────────────────────────
   router.get(
     "/plans",
-    asyncHandler(async (_req, res) => {
+    asyncHandler(async (req, res) => {
+      const planName = await localizedColumn(requestLocale(req), "plans", "plans", "name");
       const plans = await query(
-        `SELECT id, code, name, badge, max_responses, response_limit,
+        `SELECT id, code, ${planName}, badge, max_responses, response_limit,
                 priority_level, price_cents, currency, billing_interval, status
            FROM plans
           WHERE status = 'active'

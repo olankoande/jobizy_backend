@@ -5,6 +5,7 @@
 import { query, queryOne } from "../core/db";
 import { ApiError } from "../core/errors";
 import { ensureFixedPricingSchema } from "./fixed-pricing-schema";
+import { type ApiLocale, localizedColumn, localizedColumns } from "./catalog-i18n";
 
 export type PricingSettings = {
   fixed_orders_enabled: boolean;
@@ -101,10 +102,13 @@ export async function computeOrderPrice(input: {
   items: OrderLineInput[];
   urgency?: string | null;
   distance_km?: number | null;
-}): Promise<OrderPrice> {
+}, locale: ApiLocale = "fr-CA"): Promise<OrderPrice> {
+  // `locale` ne sert qu'à l'affichage (aperçu du panier) : une commande enregistrée garde les libellés français.
   const settings = await getPricingSettings();
+  const serviceName = await localizedColumn(locale, "services", "s", "name");
+  const itemTexts = await localizedColumns(locale, "service_items", "service_items", ["name", "unit_label"]);
   const service = await queryOne<any>(
-    `SELECT s.id, s.name, s.status, s.category_id, s.pricing_mode, s.travel_fee_cents, s.urgent_allowed,
+    `SELECT s.id, ${serviceName}, s.status, s.category_id, s.pricing_mode, s.travel_fee_cents, s.urgent_allowed,
             c.commission_bps_override
        FROM services s
        JOIN categories c ON c.id = s.category_id
@@ -131,7 +135,7 @@ export async function computeOrderPrice(input: {
 
   const ids = [...quantities.keys()];
   const items = await query<any>(
-    `SELECT id, name, unit_label, unit_price_cents, min_quantity, max_quantity, quantity_step, image_url, status
+    `SELECT id, ${itemTexts}, unit_price_cents, min_quantity, max_quantity, quantity_step, image_url, status
        FROM service_items
       WHERE service_id = ? AND id IN (${ids.map(() => "?").join(", ")})`,
     [service.id, ...ids],

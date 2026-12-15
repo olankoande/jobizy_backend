@@ -4,6 +4,7 @@ import { createApp } from "./app";
 import { startReminders } from "./services/reminders";
 import { ensureReferralSchema } from "./services/referral";
 import { ensureFixedPricingSchema } from "./services/fixed-pricing-schema";
+import { ensureCatalogI18nSchema } from "./services/catalog-i18n";
 
 function warnMisconfig() {
   const frontendUrl = process.env.FRONTEND_URL ?? "";
@@ -23,6 +24,7 @@ function warnMisconfig() {
 async function runStartupMigrations(attempt = 1): Promise<void> {
   try {
     await Promise.all([ensureAdminAccessSchema(), ensureReferralSchema(), ensureFixedPricingSchema()]);
+    await ensureCatalogI18nSchema();
     console.log("[startup] schema checks done");
   } catch (error) {
     const maxAttempts = 5;

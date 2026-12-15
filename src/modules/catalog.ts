@@ -2,6 +2,7 @@ import { Router } from "express";
 import { hasColumn, query, queryOne } from "../core/db";
 import { ok } from "../core/http";
 import { ensureFixedPricingSchema } from "../services/fixed-pricing-schema";
+import { localizedColumn, localizedColumns, requestLocale, translateServiceNames } from "../services/catalog-i18n";
 
 function parseLocales(value: unknown) {
   if (Array.isArray(value)) return value;
@@ -48,12 +49,15 @@ export function catalogRouter() {
     });
   });
 
-  router.get("/categories", async (_req, res) => {
+  router.get("/categories", async (req, res) => {
     const hasIcon = await hasColumn("categories", "icon");
+    const locale = requestLocale(req);
+    const name = await localizedColumn(locale, "categories", "categories", "name");
+    const texts = await localizedColumns(locale, "categories", "categories", ["description", "marketing_title", "marketing_subtitle"]);
     return ok(
       res,
       await query(
-        `SELECT id, name, slug, description, image_url, ${hasIcon ? "icon" : "NULL AS icon"}, marketing_title, marketing_subtitle, status, sort_order
+        `SELECT id, ${name}, slug, image_url, ${hasIcon ? "icon" : "NULL AS icon"}, ${texts}, status, sort_order
            FROM categories
           WHERE status = 'active'
           ORDER BY sort_order, name`,
@@ -66,11 +70,17 @@ export function catalogRouter() {
     const hasPricingMode = await hasColumn("services", "pricing_mode");
     const hasIndicativePriceLabel = await hasColumn("services", "indicative_price_label");
     const categoryId = req.query.category_id?.toString();
+    const locale = requestLocale(req);
+    const texts = await localizedColumns(locale, "services", "services", ["name", "description", "marketing_title", "price_label"]);
+    const indicative = hasIndicativePriceLabel
+      ? await localizedColumn(locale, "services", "services", "indicative_price_label")
+      : await localizedColumn(locale, "services", "services", "price_label", "indicative_price_label");
+    const pricingNote = hasPricingMode ? await localizedColumn(locale, "services", "services", "pricing_note") : "";
     const sql =
-      `SELECT id, category_id, name, slug, description, image_url, marketing_title, price_label,
-              ${hasIndicativePriceLabel ? "indicative_price_label" : "price_label AS indicative_price_label"}, status, base_publication_price_cents, sort_order,
+      `SELECT id, category_id, slug, image_url, ${texts},
+              ${indicative}, status, base_publication_price_cents, sort_order,
               ${hasPricingMode
-                ? `pricing_mode, pricing_note,
+                ? `pricing_mode, ${pricingNote},
               (SELECT MIN(si.unit_price_cents) FROM service_items si WHERE si.service_id = services.id AND si.status = 'active') AS from_price_cents,
               (SELECT COUNT(*) FROM service_items si WHERE si.service_id = services.id AND si.status = 'active') AS items_count`
                 : "'quote' AS pricing_mode, NULL AS pricing_note, NULL AS from_price_cents, 0 AS items_count"}
@@ -83,12 +93,17 @@ export function catalogRouter() {
     "/services/:id",
     async (req, res) => {
       const hasIndicativePriceLabel = await hasColumn("services", "indicative_price_label");
+      const locale = requestLocale(req);
+      const texts = await localizedColumns(locale, "services", "services", ["name", "description", "marketing_title", "price_label"]);
+      const indicative = hasIndicativePriceLabel
+        ? await localizedColumn(locale, "services", "services", "indicative_price_label")
+        : await localizedColumn(locale, "services", "services", "price_label", "indicative_price_label");
       return (
       ok(
         res,
         await queryOne(
-          `SELECT id, category_id, name, slug, description, image_url, marketing_title, price_label,
-                  ${hasIndicativePriceLabel ? "indicative_price_label" : "price_label AS indicative_price_label"}, status, base_publication_price_cents, sort_order
+          `SELECT id, category_id, slug, image_url, ${texts},
+                  ${indicative}, status, base_publication_price_cents, sort_order
              FROM services
             WHERE id = ?`,
           [String(req.params.id)],
@@ -100,7 +115,8 @@ export function catalogRouter() {
   router.get("/zones", async (req, res) => {
     const parentId = req.query.parent_id?.toString();
     const search = req.query.search?.toString().toLowerCase();
-    let sql = `SELECT id, parent_id, type, name, code, image_url, marketing_blurb, status, latitude, longitude, sort_order
+    const blurb = await localizedColumn(requestLocale(req), "zones", "zones", "marketing_blurb");
+    let sql = `SELECT id, parent_id, type, name, code, image_url, ${blurb}, status, latitude, longitude, sort_order
                  FROM zones
                 WHERE status = 'active'`;
     const params: unknown[] = [];
@@ -118,7 +134,9 @@ export function catalogRouter() {
     return ok(res, await query(sql, params));
   });
 
-  router.get("/jobizy/public-highlights", async (_req, res) => {
+  router.get("/jobizy/public-highlights", async (req, res) => {
+    const locale = requestLocale(req);
+    const cityBlurb = await localizedColumn(locale, "zones", "z", "marketing_blurb");
     const [providers, cities] = await Promise.all([
       query(
         `SELECT
@@ -164,7 +182,7 @@ export function catalogRouter() {
             z.id,
             z.name,
             z.image_url,
-            z.marketing_blurb,
+            ${cityBlurb},
             COALESCE((
               SELECT COUNT(DISTINCT pz.provider_profile_id)
               FROM provider_zones pz
@@ -205,15 +223,15 @@ export function catalogRouter() {
     };
 
     return ok(res, {
-      providers: providers.map((item: any) => ({
+      providers: await Promise.all(providers.map(async (item: any) => ({
         ...item,
-        services: normalizeJsonArray<string>(item.services),
+        services: await translateServiceNames(locale, normalizeJsonArray<string>(item.services)),
         zones: normalizeJsonArray<string>(item.zones),
-      })),
-      cities: cities.map((item: any) => ({
+      }))),
+      cities: await Promise.all(cities.map(async (item: any) => ({
         ...item,
-        top_services: normalizeJsonArray<string>(item.top_services),
-      })),
+        top_services: await translateServiceNames(locale, normalizeJsonArray<string>(item.top_services)),
+      }))),
     });
   });
 
