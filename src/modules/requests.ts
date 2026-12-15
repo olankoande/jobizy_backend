@@ -1778,7 +1778,8 @@ export function requestsRouter() {
            FROM subscriptions s
            JOIN plans p ON p.id = s.plan_id
           WHERE s.provider_profile_id = ?
-          ORDER BY s.updated_at DESC`,
+            AND NOT (s.status = 'inactive' AND s.stripe_subscription_id IS NULL)
+          ORDER BY FIELD(s.status, 'active', 'trial', 'past_due') = 0, s.updated_at DESC`,
         [providerProfile.id],
       );
       return ok(res, rows);
@@ -1834,10 +1835,23 @@ export function requestsRouter() {
 
       // Free plan: activate directly
       if (Number(plan.price_cents) === 0) {
+        // Passer au gratuit arrete aussi la facturation Stripe d'un forfait payant en cours.
+        const paidActive = await query<{ stripe_subscription_id: string }>(
+          `SELECT stripe_subscription_id FROM subscriptions
+            WHERE provider_profile_id = ? AND status IN ('active', 'trial', 'past_due') AND stripe_subscription_id IS NOT NULL`,
+          [providerProfile.id],
+        );
+        for (const row of paidActive) {
+          try {
+            await getStripeClient().subscriptions.cancel(row.stripe_subscription_id);
+          } catch (error) {
+            console.error("[stripe] cancel on downgrade failed", row.stripe_subscription_id, error);
+          }
+        }
         const subscription = await withTransaction(async (connection) => {
           const hasPlanBadge = await hasColumn("plans", "badge");
           const hasPlanMaxResponses = await hasColumn("plans", "max_responses");
-          await connection.execute(`UPDATE subscriptions SET status = 'expired', ends_at = NOW(), updated_at = NOW() WHERE provider_profile_id = ? AND status = 'active'`, [providerProfile.id]);
+          await connection.execute(`UPDATE subscriptions SET status = 'expired', ends_at = NOW(), cancel_at_period_end = 0, updated_at = NOW() WHERE provider_profile_id = ? AND status IN ('active', 'trial', 'past_due')`, [providerProfile.id]);
           const subscriptionId = createId("sub");
           await connection.execute(
             `INSERT INTO subscriptions (id, user_id, provider_profile_id, plan_id, status, starts_at, ends_at)
@@ -1864,11 +1878,16 @@ export function requestsRouter() {
       const priceId = await getOrCreateStripePriceForPlan(plan);
       const stripe = getStripeClient();
 
-      await execute(`UPDATE subscriptions SET status = 'expired', ends_at = NOW(), updated_at = NOW() WHERE provider_profile_id = ? AND status = 'active'`, [providerProfile.id]);
+      // Le plan actuel reste actif tant que le paiement n'est pas confirme : il est remplace par le webhook Stripe.
+      // 'inactive' = paiement en attente ('draft' n'existe pas dans la colonne status et faisait echouer la souscription).
+      await execute(
+        `DELETE FROM subscriptions WHERE provider_profile_id = ? AND status = 'inactive' AND stripe_subscription_id IS NULL`,
+        [providerProfile.id],
+      );
       const subscriptionId = createId("sub");
       await execute(
         `INSERT INTO subscriptions (id, user_id, provider_profile_id, plan_id, status, starts_at, ends_at)
-         VALUES (?, ?, ?, ?, 'draft', NULL, NULL)`,
+         VALUES (?, ?, ?, ?, 'inactive', NULL, NULL)`,
         [subscriptionId, req.user!.id, providerProfile.id, plan.id],
       );
 

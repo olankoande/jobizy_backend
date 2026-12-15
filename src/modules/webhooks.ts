@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { finalizeOrderPayment } from "../services/orders";
 import Stripe from "stripe";
-import { queryOne, withTransaction } from "../core/db";
+import { execute, query, queryOne, withTransaction } from "../core/db";
 import { ApiError } from "../core/errors";
 import { asyncHandler, ok } from "../core/http";
 import { sendEventEmail } from "../services/email";
@@ -297,6 +297,33 @@ async function syncSubscriptionFromStripeSubscription(subscription: Stripe.Subsc
       ],
     );
   });
+
+  // Un nouveau forfait paye remplace l'ancien : on clot les autres abonnements du prestataire
+  // (et on arrete leur facturation Stripe) seulement une fois le nouveau confirme.
+  if (localStatus === "active" || localStatus === "trial") {
+    const others = await query<{ id: string; stripe_subscription_id: string | null }>(
+      `SELECT o.id, o.stripe_subscription_id
+         FROM subscriptions o
+         JOIN subscriptions cur ON cur.id = ?
+        WHERE o.provider_profile_id = cur.provider_profile_id
+          AND o.id <> cur.id
+          AND o.status IN ('active', 'trial', 'past_due')`,
+      [localSubscriptionId],
+    );
+    for (const other of others) {
+      if (other.stripe_subscription_id && other.stripe_subscription_id !== subscription.id) {
+        try {
+          await getStripeClient().subscriptions.cancel(other.stripe_subscription_id);
+        } catch (error) {
+          console.error("[stripe] cancel replaced subscription failed", other.stripe_subscription_id, error);
+        }
+      }
+      await execute(
+        `UPDATE subscriptions SET status = 'expired', ends_at = NOW(), cancel_at_period_end = 0, updated_at = NOW() WHERE id = ?`,
+        [other.id],
+      );
+    }
+  }
 }
 
 async function ensureSubscriptionCheckoutPaymentRecorded(session: Stripe.Checkout.Session) {

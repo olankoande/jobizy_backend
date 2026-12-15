@@ -104,7 +104,7 @@ export function billingRouter() {
             `UPDATE subscriptions
                 SET status = 'cancelled', updated_at = NOW()
               WHERE user_id = ?
-                AND status IN ('draft', 'active', 'trial', 'past_due')`,
+                AND status IN ('inactive', 'active', 'trial', 'past_due')`,
             [userId],
           );
           await conn.execute(
@@ -133,7 +133,7 @@ export function billingRouter() {
         await conn.execute(
           `INSERT INTO subscriptions
              (id, user_id, provider_profile_id, plan_id, status)
-           VALUES (?, ?, ?, ?, 'draft')`,
+           VALUES (?, ?, ?, ?, 'inactive')`,
           [subscriptionId, userId, providerProfile.id, plan.id],
         );
       });

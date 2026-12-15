@@ -53,8 +53,27 @@ async function upsert(connection, table, row, updateKeys = Object.keys(row).filt
   await connection.execute(sql, keys.map((key) => row[key]));
 }
 
+// Categories et services retires du catalogue (cours et nettoyage) : leurs lignes et tout ce qui en depend
+// (prestataire, demandes, messages...) ne sont plus crees.
+const REMOVED_SEED_IDS = new Set([
+  "cat_seed_education",
+  "sub_seed_tutoring",
+  "sub_seed_cleaning",
+  "svc_seed_moveout",
+  "svc_seed_tutormath",
+  "usr_seed_tutor",
+]);
+
+function dependsOnRemoved(row) {
+  return Object.values(row).some((value) => typeof value === "string" && REMOVED_SEED_IDS.has(value));
+}
+
 async function execMany(connection, statements) {
   for (const statement of statements) {
+    if (dependsOnRemoved(statement.row)) {
+      if (statement.row.id) REMOVED_SEED_IDS.add(statement.row.id);
+      continue;
+    }
     await upsert(connection, statement.table, statement.row, statement.updateKeys);
   }
 }

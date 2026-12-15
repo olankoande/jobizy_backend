@@ -5,14 +5,15 @@
  * Variables : DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD.
  * Option --plans : met aussi le plan Pro à 19,99 $/mois et Starter à 9,99 $/mois.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import mysql from "mysql2/promise";
 
 // Images des prestations : assets/catalog/<slug>.jpg, chargees dans media_files
-// et servies par le backend (/api/v1/media/<id>). Une image changee dans l'admin n'est jamais ecrasee.
+// et servies par le backend (/api/v1/media/<id>). Une image televersee dans l'admin n'est jamais ecrasee ;
+// les anciennes images du catalogue (catalog-*) qui ne servent plus sont supprimees a la fin.
 const IMAGE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "assets", "catalog");
 
 async function upsertCatalogImage(connection, slug) {
@@ -20,7 +21,8 @@ async function upsertCatalogImage(connection, slug) {
     const file = path.join(IMAGE_DIR, `${slug}.${ext}`);
     if (!existsSync(file)) continue;
     const data = readFileSync(file);
-    const id = `catalog-${slug}`;
+    // L'empreinte du fichier dans l'id : une image changee a une nouvelle URL (pas de vieux cache navigateur).
+    const id = `catalog-${slug}-${createHash("sha1").update(data).digest("hex").slice(0, 8)}`;
     await connection.execute(
       `INSERT INTO media_files (id, filename, mime_type, size_bytes, data) VALUES (?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE filename = VALUES(filename), mime_type = VALUES(mime_type), size_bytes = VALUES(size_bytes), data = VALUES(data)`,
@@ -306,17 +308,26 @@ async function main() {
              VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)
              ON DUPLICATE KEY UPDATE service_id = VALUES(service_id), name = VALUES(name), unit_label = VALUES(unit_label),
                                      unit_price_cents = VALUES(unit_price_cents), sort_order = VALUES(sort_order),
-                                     image_url = COALESCE(image_url, VALUES(image_url))`,
+                                     image_url = IF(image_url IS NULL OR image_url LIKE '/api/v1/media/catalog-%', VALUES(image_url), image_url)`,
             [randomUUID(), serviceId, name, slug, unit, Math.round(price * 100), itemIndex, imageUrl],
           );
           itemCount += 1;
         }
         const serviceImage = (await upsertCatalogImage(connection, service.slug)) ?? firstImage;
         if (serviceImage) {
-          await connection.execute(`UPDATE services SET image_url = COALESCE(image_url, ?) WHERE id = ?`, [serviceImage, serviceId]);
+          await connection.execute(
+            `UPDATE services SET image_url = ? WHERE id = ? AND (image_url IS NULL OR image_url LIKE '/api/v1/media/catalog-%')`,
+            [serviceImage, serviceId],
+          );
         }
       }
     }
+
+    await connection.execute(
+      `DELETE FROM media_files WHERE id LIKE 'catalog-%'
+         AND CONCAT('/api/v1/media/', id) NOT IN (SELECT image_url FROM service_items WHERE image_url IS NOT NULL)
+         AND CONCAT('/api/v1/media/', id) NOT IN (SELECT image_url FROM services WHERE image_url IS NOT NULL)`,
+    );
 
     if (process.argv.includes("--plans")) {
       await connection.execute(`UPDATE plans SET price_cents = 1999 WHERE code = 'pro'`);
