@@ -55,6 +55,23 @@ async function loadOrderItems(requestId: string) {
 export function ordersRouter() {
   const router = Router();
 
+  // Images du catalogue (public, mises en cache par le navigateur).
+  router.get(
+    "/media/:id",
+    asyncHandler(async (req, res) => {
+      await ensureFixedPricingSchema();
+      const file = await queryOne<{ mime_type: string; data: Buffer }>(
+        `SELECT mime_type, data FROM media_files WHERE id = ?`,
+        [String(req.params.id)],
+      );
+      if (!file) throw new ApiError(404, "MEDIA_NOT_FOUND", "Image introuvable.");
+      res.setHeader("Content-Type", file.mime_type);
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+      res.end(file.data);
+    }),
+  );
+
   // Catalogue : prestations d'un service à prix fixe (public).
   router.get(
     "/services/:id/items",

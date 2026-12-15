@@ -115,6 +115,18 @@ async function runMigration() {
   await addColumn("requests", "order_payment_id", "CHAR(36) NULL");
   await addColumn("requests", "selection_deadline_at", "DATETIME NULL");
 
+  // Images du catalogue, stockees en base pour survivre aux redeploiements.
+  await execute(`
+    CREATE TABLE IF NOT EXISTS media_files (
+      id VARCHAR(64) NOT NULL PRIMARY KEY,
+      filename VARCHAR(255) NOT NULL,
+      mime_type VARCHAR(100) NOT NULL,
+      size_bytes INT UNSIGNED NOT NULL,
+      data MEDIUMBLOB NOT NULL,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+
   await execute(`
     CREATE TABLE IF NOT EXISTS request_items (
       id CHAR(36) NOT NULL,

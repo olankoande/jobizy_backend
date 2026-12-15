@@ -6,7 +6,30 @@
  * Option --plans : met aussi le plan Pro à 19,99 $/mois et Starter à 9,99 $/mois.
  */
 import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import mysql from "mysql2/promise";
+
+// Images des prestations : assets/catalog/<slug>.jpg, chargees dans media_files
+// et servies par le backend (/api/v1/media/<id>). Une image changee dans l'admin n'est jamais ecrasee.
+const IMAGE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "assets", "catalog");
+
+async function upsertCatalogImage(connection, slug) {
+  for (const [ext, mime] of [["jpg", "image/jpeg"], ["png", "image/png"], ["svg", "image/svg+xml"]]) {
+    const file = path.join(IMAGE_DIR, `${slug}.${ext}`);
+    if (!existsSync(file)) continue;
+    const data = readFileSync(file);
+    const id = `catalog-${slug}`;
+    await connection.execute(
+      `INSERT INTO media_files (id, filename, mime_type, size_bytes, data) VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE filename = VALUES(filename), mime_type = VALUES(mime_type), size_bytes = VALUES(size_bytes), data = VALUES(data)`,
+      [id, `${slug}.${ext}`, mime, data.length, data],
+    );
+    return `/api/v1/media/${id}`;
+  }
+  return null;
+}
 
 const NOTE_REGULATED =
   "Les interventions reglementees doivent etre reservees aux prestataires disposant des qualifications necessaires dans la province concernee.";
@@ -232,9 +255,9 @@ async function main() {
   });
 
   const [tables] = await connection.query(
-    `SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'service_items'`,
+    `SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('service_items', 'media_files')`,
   );
-  if (tables.length === 0) {
+  if (tables.length < 2) {
     throw new Error("La table service_items n'existe pas encore : demarrez d'abord le backend pour appliquer la migration.");
   }
 
@@ -274,15 +297,23 @@ async function main() {
         }
         serviceCount += 1;
 
+        let firstImage = null;
         for (const [itemIndex, [slug, name, unit, price]] of service.items.entries()) {
+          const imageUrl = await upsertCatalogImage(connection, slug);
+          firstImage = firstImage ?? imageUrl;
           await connection.execute(
-            `INSERT INTO service_items (id, service_id, name, slug, unit_label, unit_price_cents, sort_order, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
+            `INSERT INTO service_items (id, service_id, name, slug, unit_label, unit_price_cents, sort_order, status, image_url)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)
              ON DUPLICATE KEY UPDATE service_id = VALUES(service_id), name = VALUES(name), unit_label = VALUES(unit_label),
-                                     unit_price_cents = VALUES(unit_price_cents), sort_order = VALUES(sort_order)`,
-            [randomUUID(), serviceId, name, slug, unit, Math.round(price * 100), itemIndex],
+                                     unit_price_cents = VALUES(unit_price_cents), sort_order = VALUES(sort_order),
+                                     image_url = COALESCE(image_url, VALUES(image_url))`,
+            [randomUUID(), serviceId, name, slug, unit, Math.round(price * 100), itemIndex, imageUrl],
           );
           itemCount += 1;
+        }
+        const serviceImage = (await upsertCatalogImage(connection, service.slug)) ?? firstImage;
+        if (serviceImage) {
+          await connection.execute(`UPDATE services SET image_url = COALESCE(image_url, ?) WHERE id = ?`, [serviceImage, serviceId]);
         }
       }
     }

@@ -123,6 +123,33 @@ export function adminFixedPricingRouter() {
     }),
   );
 
+  // ── Images (upload depuis l'admin, stockees en base) ─────────────────────
+  router.post(
+    "/admin/media",
+    requirePermission("platform.edit"),
+    asyncHandler(async (req, res) => {
+      await ensureFixedPricingSchema();
+      const payload = z
+        .object({
+          filename: z.string().min(1).max(255),
+          mime_type: z.enum(["image/jpeg", "image/png", "image/webp", "image/gif", "image/svg+xml"]),
+          data_base64: z.string().min(10),
+        })
+        .parse(req.body);
+      const data = Buffer.from(payload.data_base64.replace(/^data:[^,]+,/, ""), "base64");
+      if (data.length === 0 || data.length > 5 * 1024 * 1024) {
+        throw new ApiError(400, "MEDIA_TOO_LARGE", "Image vide ou trop lourde (5 Mo maximum).");
+      }
+      const id = createId("media");
+      await execute(
+        `INSERT INTO media_files (id, filename, mime_type, size_bytes, data) VALUES (?, ?, ?, ?, ?)`,
+        [id, payload.filename, payload.mime_type, data.length, data],
+      );
+      await writeAuditLog(null, req.user!.id, "media", id, "uploaded", { filename: payload.filename, size: data.length }, req.ip ?? null);
+      return created(res, { id, url: `/api/v1/media/${id}` });
+    }),
+  );
+
   // ── Réglages de tarification ─────────────────────────────────────────────
   router.get(
     "/admin/pricing-settings",

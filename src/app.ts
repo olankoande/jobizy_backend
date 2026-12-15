@@ -59,6 +59,8 @@ export function createApp() {
   app.use("/static/invoices", express.static(path.resolve(process.cwd(), "storage", "invoices")));
   // Raw body required for Stripe webhook signature verification — must be registered before express.json()
   app.use("/api/v1/webhooks/stripe", express.raw({ type: "application/json" }));
+  // Les uploads d'images de l'admin arrivent en base64 : limite plus haute sur cette route seulement.
+  app.use("/api/v1/admin/media", express.json({ limit: "8mb" }));
   app.use(express.json());
   app.use(morgan("dev"));
   app.use(authOptional);
