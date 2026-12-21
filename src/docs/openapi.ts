@@ -56,7 +56,10 @@ export const openApiSpec = {
       get: { tags: ["Quotes"], summary: "Lister les offres" },
       post: { tags: ["Quotes"], summary: "Envoyer une offre prestataire" },
     },
-    "/quotes/{id}": { patch: { tags: ["Quotes"], summary: "Modifier une offre" } },
+    "/quotes/{id}": {
+      get: { tags: ["Quotes"], summary: "Lire une offre (client de la demande ou prestataire auteur)" },
+      patch: { tags: ["Quotes"], summary: "Modifier une offre" },
+    },
     "/quotes/{id}/withdraw": { post: { tags: ["Quotes"], summary: "Retirer une offre" } },
     "/quotes/{id}/reject": { post: { tags: ["Quotes"], summary: "Refuser une offre cote client" } },
     "/missions": { get: { tags: ["Missions"], summary: "Lister mes missions" } },

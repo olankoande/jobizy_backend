@@ -424,6 +424,20 @@ async function getOrCreateConversation(
   return (createdRows as any[])[0];
 }
 
+// Offer + provider + request context + the offer's conversation (with unread count for the viewer).
+// First placeholder is the viewer's user id (used for the unread count).
+const QUOTE_WITH_CONVERSATION_SELECT = `
+  SELECT q.*, pp.display_name, pp.business_name, pp.rating_avg, pp.rating_count, pp.user_id AS provider_user_id,
+         r.title AS request_title, r.status AS request_status, r.client_user_id,
+         c.id AS conversation_id,
+         (SELECT COUNT(*) FROM messages m
+           WHERE m.conversation_id = c.id AND m.read_at IS NULL AND m.sender_user_id <> ?) AS unread_count,
+         (SELECT MAX(m.created_at) FROM messages m WHERE m.conversation_id = c.id) AS last_message_at
+    FROM quotes q
+    JOIN provider_profiles pp ON pp.id = q.provider_profile_id
+    JOIN requests r ON r.id = q.request_id
+    LEFT JOIN conversations c ON c.request_id = q.request_id AND c.provider_profile_id = q.provider_profile_id`;
+
 async function ensureConversationAccess(userId: string, conversationId: string) {
   const conversation = await queryOne<any>(
     `SELECT c.*, pp.user_id AS provider_user_id
@@ -1016,15 +1030,38 @@ export function requestsRouter() {
       const ownedRequest = await queryOne<any>(`SELECT id FROM requests WHERE id = ? AND client_user_id = ?`, [requestId, req.user!.id]);
       const providerProfile = ownedRequest ? null : await queryOne<any>(`SELECT id FROM provider_profiles WHERE user_id = ?`, [req.user!.id]);
       const rows = await query<any>(
-        `SELECT q.*, pp.display_name, pp.business_name, pp.rating_avg, pp.rating_count,
-                c.id AS conversation_id
-           FROM quotes q
-           JOIN provider_profiles pp ON pp.id = q.provider_profile_id
-           LEFT JOIN conversations c ON c.request_id = q.request_id AND c.provider_profile_id = q.provider_profile_id
+        `${QUOTE_WITH_CONVERSATION_SELECT}
           WHERE q.request_id = ?` + (ownedRequest ? "" : providerProfile ? " AND q.provider_profile_id = ?" : " AND 1 = 0") + ` ORDER BY q.updated_at DESC`,
-        ownedRequest ? [requestId] : providerProfile ? [requestId, providerProfile.id] : [requestId],
+        ownedRequest ? [req.user!.id, requestId] : providerProfile ? [req.user!.id, requestId, providerProfile.id] : [req.user!.id, requestId],
       );
+
+      // The client has now seen every offer on their request: clear the "new offers" badge.
+      if (ownedRequest) {
+        const requestColumns = await getRequestsColumnSupport();
+        if (requestColumns.hasNewOffersCount) {
+          await execute(`UPDATE requests SET new_offers_count = 0 WHERE id = ? AND new_offers_count <> 0`, [requestId]);
+        }
+      }
       return ok(res, rows);
+    }),
+  );
+
+  router.get(
+    "/quotes/:id",
+    asyncHandler(async (req, res) => {
+      const quote = await queryOne<any>(
+        `${QUOTE_WITH_CONVERSATION_SELECT}
+          WHERE q.id = ?`,
+        [req.user!.id, String(req.params.id)],
+      );
+      if (!quote) {
+        throw new ApiError(404, "QUOTE_NOT_FOUND", "Offre introuvable.");
+      }
+      // Only the client who owns the request, or the provider who wrote the offer, may read it.
+      if (quote.client_user_id !== req.user!.id && quote.provider_user_id !== req.user!.id) {
+        throw new ApiError(403, "QUOTE_FORBIDDEN", "Acces refuse a cette offre.");
+      }
+      return ok(res, quote);
     }),
   );
 
@@ -1572,10 +1609,20 @@ export function requestsRouter() {
     "/conversations",
     asyncHandler(async (req, res) => {
       const providerProfile = await queryOne<any>(`SELECT id FROM provider_profiles WHERE user_id = ?`, [req.user!.id]);
+      const requestId = typeof req.query.request_id === "string" && req.query.request_id ? req.query.request_id : null;
+      const accessClause = providerProfile ? "(c.client_user_id = ? OR c.provider_profile_id = ?)" : "c.client_user_id = ?";
+      const params: string[] = providerProfile ? [req.user!.id, req.user!.id, providerProfile.id] : [req.user!.id, req.user!.id];
+      if (requestId) params.push(requestId);
       const rows = await query<any>(
         `SELECT
             c.*,
             r.title AS request_title,
+            r.status AS request_status,
+            pp.display_name AS provider_display_name,
+            pp.business_name AS provider_business_name,
+            q.id AS quote_id,
+            q.status AS quote_status,
+            q.estimated_price_cents AS quote_estimated_price_cents,
             (
               SELECT body FROM messages m WHERE m.conversation_id = c.id ORDER BY m.created_at DESC LIMIT 1
             ) AS last_message,
@@ -1588,8 +1635,10 @@ export function requestsRouter() {
             ) AS unread_count
            FROM conversations c
            LEFT JOIN requests r ON r.id = c.request_id
-          WHERE c.client_user_id = ?` + (providerProfile ? " OR c.provider_profile_id = ?" : "") + ` ORDER BY COALESCE(last_message_at, c.updated_at) DESC`,
-        providerProfile ? [req.user!.id, req.user!.id, providerProfile.id] : [req.user!.id, req.user!.id],
+           LEFT JOIN provider_profiles pp ON pp.id = c.provider_profile_id
+           LEFT JOIN quotes q ON q.request_id = c.request_id AND q.provider_profile_id = c.provider_profile_id
+          WHERE ${accessClause}` + (requestId ? " AND c.request_id = ?" : "") + ` ORDER BY COALESCE(last_message_at, c.updated_at) DESC`,
+        params,
       );
       return ok(res, rows);
     }),
@@ -1598,8 +1647,34 @@ export function requestsRouter() {
   router.get(
     "/conversations/:id/messages",
     asyncHandler(async (req, res) => {
-      await ensureConversationAccess(req.user!.id, String(req.params.id));
-      return ok(res, await query<any>(`SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC`, [String(req.params.id)]));
+      const conversation = await ensureConversationAccess(req.user!.id, String(req.params.id));
+      const messages = await query<any>(`SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC`, [conversation.id]);
+
+      // Opening a thread marks the other party's messages as read for the viewer.
+      const hasUnread = messages.some((message) => !message.read_at && message.sender_user_id !== req.user!.id);
+      if (hasUnread) {
+        await execute(
+          `UPDATE messages SET read_at = NOW() WHERE conversation_id = ? AND read_at IS NULL AND sender_user_id <> ?`,
+          [conversation.id, req.user!.id],
+        );
+        if (conversation.client_user_id === req.user!.id && conversation.request_id && !conversation.mission_id) {
+          const requestColumns = await getRequestsColumnSupport();
+          if (requestColumns.hasUnreadMessagesClientCount) {
+            // Keep the request badge in sync with what is still unread across all of its offer threads.
+            await execute(
+              `UPDATE requests
+                  SET unread_messages_client_count = (
+                    SELECT COUNT(*) FROM messages m
+                      JOIN conversations c ON c.id = m.conversation_id
+                     WHERE c.request_id = ? AND m.read_at IS NULL AND m.sender_user_id <> ?
+                  )
+                WHERE id = ?`,
+              [conversation.request_id, req.user!.id, conversation.request_id],
+            );
+          }
+        }
+      }
+      return ok(res, messages);
     }),
   );
 
