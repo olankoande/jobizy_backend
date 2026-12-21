@@ -10,6 +10,7 @@ import { errorMiddleware } from "./core/http";
 import { openApiSpec } from "./docs/openapi";
 import { adminRouter } from "./modules/admin";
 import { adminFixedPricingRouter } from "./modules/admin-fixed-pricing";
+import { adminPaymentsRouter } from "./modules/admin-payments";
 import { authRouter } from "./modules/auth";
 import { billingRouter } from "./modules/billing";
 import { catalogRouter } from "./modules/catalog";
@@ -94,6 +95,7 @@ export function createApp() {
   app.use("/api/v1", billingRouter());
   app.use("/api/v1", referralsRouter());
   app.use("/api/v1", adminFixedPricingRouter());
+  app.use("/api/v1", adminPaymentsRouter());
   app.use("/api/v1", adminRouter());
 
   app.use(errorMiddleware);
