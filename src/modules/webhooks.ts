@@ -9,6 +9,7 @@ import { createInvoiceForPayment } from "../services/invoice";
 import { createInAppNotification, publishRequest } from "../services/request-publication";
 import { getStripeClient, getStripeWebhookSecret } from "../services/stripe";
 import { createId } from "../core/store";
+import { detachConnectedAccount, syncConnectedAccount } from "../services/stripe-connect";
 
 type StripeInvoiceLike = Stripe.Invoice & {
   subscription?: string | Stripe.Subscription | null;
@@ -732,6 +733,27 @@ function mapStripeSubscriptionStatus(status: Stripe.Subscription.Status) {
   }
 }
 
+/**
+ * Vérifie la signature avec le secret du webhook de la plateforme, puis avec celui
+ * du webhook Connect (événements des comptes connectés) s'il est configuré.
+ * Les deux endpoints Stripe peuvent pointer vers la même URL.
+ */
+function constructStripeEvent(payload: Buffer, signature: string) {
+  const stripe = getStripeClient();
+  const secrets = [getStripeWebhookSecret(), process.env.STRIPE_CONNECT_WEBHOOK_SECRET?.trim()].filter(
+    (value): value is string => Boolean(value),
+  );
+  let lastError: unknown = null;
+  for (const secret of secrets) {
+    try {
+      return stripe.webhooks.constructEvent(payload, signature, secret);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
 export function webhooksRouter() {
   const router = Router();
 
@@ -744,11 +766,7 @@ export function webhooksRouter() {
         throw new ApiError(400, "STRIPE_SIGNATURE_MISSING", "Missing Stripe signature");
       }
 
-      const event = getStripeClient().webhooks.constructEvent(
-        req.body as Buffer,
-        signature,
-        getStripeWebhookSecret(),
-      );
+      const event = constructStripeEvent(req.body as Buffer, signature);
 
       if (await hasProcessedStripeEvent(event.id)) {
         return ok(res, { received: true, type: event.type, duplicate: true });
@@ -777,6 +795,13 @@ export function webhooksRouter() {
           break;
         case "invoice.paid":
           await handleSubscriptionInvoicePaid(event.data.object as StripeInvoiceCompat);
+          break;
+        // Comptes connectés des prestataires (webhook Connect)
+        case "account.updated":
+          await syncConnectedAccount(event.data.object as Stripe.Account);
+          break;
+        case "account.application.deauthorized":
+          if (event.account) await detachConnectedAccount(event.account);
           break;
         default:
           break;
