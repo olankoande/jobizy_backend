@@ -11,6 +11,7 @@ import { localizedColumn, localizedColumns, requestLocale } from "../services/ca
 import { finalizeOrderPayment, notifyUser } from "../services/orders";
 import { computeOrderPrice, getPricingSettings } from "../services/pricing";
 import { getStripeClient } from "../services/stripe";
+import { createProviderDashboardLink, createProviderOnboardingLink, getProviderConnectStatus } from "../services/stripe-connect";
 
 const orderLinesSchema = z
   .array(z.object({ service_item_id: z.string().min(1), quantity: z.number().int().positive().max(1000) }))
@@ -424,40 +425,23 @@ export function ordersRouter() {
     }),
   );
 
-  // ── Versements prestataire (Stripe Connect Express) ───────────────────────
+  // ── Versements prestataire (Stripe Connect Express, comptes individuels) ──
   router.get(
     "/provider-profiles/me/payouts",
     authRequired,
     asyncHandler(async (req, res) => {
       await ensureFixedPricingSchema();
-      const profile = await queryOne<any>(`SELECT id, stripe_account_id, payouts_enabled FROM provider_profiles WHERE user_id = ?`, [req.user!.id]);
-      if (!profile) throw new ApiError(404, "PROVIDER_PROFILE_NOT_FOUND", "Profil prestataire introuvable.");
-      let payoutsEnabled = Number(profile.payouts_enabled) === 1;
-      let detailsSubmitted = false;
-      if (profile.stripe_account_id) {
-        try {
-          const account = await getStripeClient().accounts.retrieve(profile.stripe_account_id);
-          payoutsEnabled = Boolean(account.payouts_enabled);
-          detailsSubmitted = Boolean(account.details_submitted);
-          if (payoutsEnabled !== (Number(profile.payouts_enabled) === 1)) {
-            await execute(`UPDATE provider_profiles SET payouts_enabled = ? WHERE id = ?`, [payoutsEnabled ? 1 : 0, profile.id]);
-          }
-        } catch {
-          // Compte inaccessible : on garde la dernière valeur connue.
-        }
-      }
+      const { provider, status } = await getProviderConnectStatus(req.user!.id);
       const pending = await queryOne<{ total: number }>(
         `SELECT COALESCE(SUM(provider_payout_cents), 0) AS total FROM missions WHERE provider_profile_id = ? AND payout_status = 'pending'`,
-        [profile.id],
+        [provider.id],
       );
       const paid = await queryOne<{ total: number }>(
         `SELECT COALESCE(SUM(provider_payout_cents), 0) AS total FROM missions WHERE provider_profile_id = ? AND payout_status = 'transferred'`,
-        [profile.id],
+        [provider.id],
       );
       return ok(res, {
-        connected: Boolean(profile.stripe_account_id),
-        details_submitted: detailsSubmitted,
-        payouts_enabled: payoutsEnabled,
+        ...status,
         pending_payout_cents: Number(pending?.total ?? 0),
         transferred_payout_cents: Number(paid?.total ?? 0),
       });
@@ -469,34 +453,23 @@ export function ordersRouter() {
     authRequired,
     asyncHandler(async (req, res) => {
       await ensureFixedPricingSchema();
-      const profile = await queryOne<any>(`SELECT id, stripe_account_id FROM provider_profiles WHERE user_id = ?`, [req.user!.id]);
-      if (!profile) throw new ApiError(404, "PROVIDER_PROFILE_NOT_FOUND", "Profil prestataire introuvable.");
-      const stripe = getStripeClient();
-      let accountId = profile.stripe_account_id as string | null;
-      try {
-        if (!accountId) {
-          const account = await stripe.accounts.create({
-            type: "express",
-            country: "CA",
-            email: req.user!.email,
-            capabilities: { transfers: { requested: true } },
-            metadata: { local_provider_profile_id: profile.id },
-          });
-          accountId = account.id;
-          await execute(`UPDATE provider_profiles SET stripe_account_id = ? WHERE id = ?`, [accountId, profile.id]);
-        }
-        const { frontendUrl, locale } = frontendBase(req);
-        const link = await stripe.accountLinks.create({
-          account: accountId,
-          type: "account_onboarding",
+      const { frontendUrl, locale } = frontendBase(req);
+      return ok(
+        res,
+        await createProviderOnboardingLink(req.user!.id, {
           refresh_url: `${frontendUrl}/${locale}/pro/parametres?payouts=refresh`,
           return_url: `${frontendUrl}/${locale}/pro/parametres?payouts=done`,
-        });
-        return ok(res, { url: link.url });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "Erreur Stripe";
-        throw new ApiError(502, "STRIPE_CONNECT_FAILED", `Configuration des versements impossible : ${message}`);
-      }
+        }),
+      );
+    }),
+  );
+
+  router.post(
+    "/provider-profiles/me/payouts/dashboard",
+    authRequired,
+    asyncHandler(async (req, res) => {
+      await ensureFixedPricingSchema();
+      return ok(res, await createProviderDashboardLink(req.user!.id));
     }),
   );
 

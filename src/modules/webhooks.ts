@@ -7,8 +7,9 @@ import { asyncHandler, ok } from "../core/http";
 import { sendEventEmail } from "../services/email";
 import { createInvoiceForPayment } from "../services/invoice";
 import { createInAppNotification, publishRequest } from "../services/request-publication";
-import { getStripeClient, getStripeWebhookSecret } from "../services/stripe";
+import { getStripeClient, getStripeConnectWebhookSecret, getStripeWebhookSecret } from "../services/stripe";
 import { createId } from "../core/store";
+import { detachConnectedAccount, syncConnectedAccount } from "../services/stripe-connect";
 
 type StripeInvoiceLike = Stripe.Invoice & {
   subscription?: string | Stripe.Subscription | null;
@@ -744,11 +745,7 @@ export function webhooksRouter() {
         throw new ApiError(400, "STRIPE_SIGNATURE_MISSING", "Missing Stripe signature");
       }
 
-      const event = getStripeClient().webhooks.constructEvent(
-        req.body as Buffer,
-        signature,
-        getStripeWebhookSecret(),
-      );
+      const event = getStripeClient().webhooks.constructEvent(req.body as Buffer, signature, getStripeWebhookSecret());
 
       if (await hasProcessedStripeEvent(event.id)) {
         return ok(res, { received: true, type: event.type, duplicate: true });
@@ -779,6 +776,44 @@ export function webhooksRouter() {
           await handleSubscriptionInvoicePaid(event.data.object as StripeInvoiceCompat);
           break;
         default:
+          break;
+      }
+
+      await markStripeEventProcessed(event);
+
+      return ok(res, { received: true, type: event.type });
+    }),
+  );
+
+  // Événements des comptes connectés (prestataires Stripe Connect Express).
+  router.post(
+    "/webhooks/stripe/connect",
+    asyncHandler(async (req, res) => {
+      const signature = req.header("stripe-signature");
+
+      if (!signature) {
+        throw new ApiError(400, "STRIPE_SIGNATURE_MISSING", "Missing Stripe signature");
+      }
+
+      const event = getStripeClient().webhooks.constructEvent(
+        req.body as Buffer,
+        signature,
+        getStripeConnectWebhookSecret(),
+      );
+
+      if (await hasProcessedStripeEvent(event.id)) {
+        return ok(res, { received: true, type: event.type, duplicate: true });
+      }
+
+      switch (event.type) {
+        case "account.updated":
+          await syncConnectedAccount(event.data.object as Stripe.Account);
+          break;
+        case "account.application.deauthorized":
+          if (event.account) await detachConnectedAccount(event.account);
+          break;
+        default:
+          // payout.paid / payout.failed : accusé de réception seulement.
           break;
       }
 
