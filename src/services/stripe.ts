@@ -27,6 +27,16 @@ export function getStripeWebhookSecret() {
   return secret;
 }
 
+export function getStripeConnectWebhookSecret() {
+  const secret = process.env.STRIPE_CONNECT_WEBHOOK_SECRET;
+
+  if (!secret) {
+    throw new ApiError(500, "STRIPE_WEBHOOK_NOT_CONFIGURED", "Stripe Connect webhook secret is not configured");
+  }
+
+  return secret;
+}
+
 function normalizeStripeInterval(value: string) {
   const normalized = value.trim().toLowerCase();
 
