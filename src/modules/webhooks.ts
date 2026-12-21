@@ -7,7 +7,7 @@ import { asyncHandler, ok } from "../core/http";
 import { sendEventEmail } from "../services/email";
 import { createInvoiceForPayment } from "../services/invoice";
 import { createInAppNotification, publishRequest } from "../services/request-publication";
-import { getStripeClient, getStripeWebhookSecret } from "../services/stripe";
+import { getStripeClient, getStripeConnectWebhookSecret, getStripeWebhookSecret } from "../services/stripe";
 import { createId } from "../core/store";
 
 type StripeInvoiceLike = Stripe.Invoice & {
@@ -779,6 +779,51 @@ export function webhooksRouter() {
           await handleSubscriptionInvoicePaid(event.data.object as StripeInvoiceCompat);
           break;
         default:
+          break;
+      }
+
+      await markStripeEventProcessed(event);
+
+      return ok(res, { received: true, type: event.type });
+    }),
+  );
+
+  // Événements des comptes connectés (prestataires Stripe Connect Express).
+  router.post(
+    "/webhooks/stripe/connect",
+    asyncHandler(async (req, res) => {
+      const signature = req.header("stripe-signature");
+
+      if (!signature) {
+        throw new ApiError(400, "STRIPE_SIGNATURE_MISSING", "Missing Stripe signature");
+      }
+
+      const event = getStripeClient().webhooks.constructEvent(
+        req.body as Buffer,
+        signature,
+        getStripeConnectWebhookSecret(),
+      );
+
+      if (await hasProcessedStripeEvent(event.id)) {
+        return ok(res, { received: true, type: event.type, duplicate: true });
+      }
+
+      switch (event.type) {
+        case "account.updated": {
+          const account = event.data.object as Stripe.Account;
+          await execute(`UPDATE provider_profiles SET payouts_enabled = ? WHERE stripe_account_id = ?`, [
+            account.payouts_enabled ? 1 : 0,
+            account.id,
+          ]);
+          break;
+        }
+        case "account.application.deauthorized":
+          if (event.account) {
+            await execute(`UPDATE provider_profiles SET payouts_enabled = 0 WHERE stripe_account_id = ?`, [event.account]);
+          }
+          break;
+        default:
+          // payout.paid / payout.failed : accusé de réception seulement.
           break;
       }
 
