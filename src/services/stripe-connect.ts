@@ -2,19 +2,20 @@
  * Stripe Connect (comptes Express) pour les prestataires Jobizy.
  *
  * Les prestataires sont toujours des particuliers (travailleurs autonomes), jamais
- * des entreprises : chaque compte connecté est créé avec `business_type: "individual"`
+ * des entreprises : chaque compte connecté est créé avec `entity_type: "individual"`
  * afin que le formulaire Stripe ne demande que l'identité de la personne, sans
  * numéro d'entreprise ni représentants. Le site web et le titre du poste, que Stripe exige
  * aussi des particuliers, sont préremplis pour ne pas dérouter le prestataire.
+ *
+ * Les comptes sont créés avec l'API Accounts v2 : Stripe refuse `POST /v1/accounts` aux
+ * nouvelles plateformes. Les autres appels v1 (lecture, transferts, lien de connexion) et
+ * l'événement `account.updated` restent valables pour ces comptes.
  */
 import Stripe from "stripe";
 import { execute, queryOne } from "../core/db";
 import { ApiError } from "../core/errors";
 import { notifyUser } from "./orders";
 import { getStripeClient } from "./stripe";
-
-/** Code d'activité Stripe : « Services personnels divers ». Modifiable par variable d'environnement. */
-const DEFAULT_PROVIDER_MCC = "7299";
 
 export type ConnectStatus = {
   connected: boolean;
@@ -61,33 +62,60 @@ function publicSiteUrl() {
   return url.startsWith("https://") ? url : null;
 }
 
-/** Paramètres de création d'un compte Express pour un particulier au Canada. */
-export function buildIndividualAccountParams(provider: Omit<ProviderRow, "stripe_account_id" | "payouts_enabled">): Stripe.AccountCreateParams {
-  const individual: Stripe.AccountCreateParams.Individual = {
-    email: provider.email,
-    relationship: { title: "Travailleur autonome" },
-  };
-  if (provider.first_name?.trim()) individual.first_name = provider.first_name.trim();
-  if (provider.last_name?.trim()) individual.last_name = provider.last_name.trim();
+/**
+ * Paramètres de création d'un compte Express pour un particulier au Canada. Le compte ne fait
+ * que recevoir des transferts (configuration `recipient`) : c'est Jobizy qui encaisse le client,
+ * paie les frais Stripe et répond des soldes négatifs.
+ */
+export function buildIndividualAccountParams(
+  provider: Omit<ProviderRow, "stripe_account_id" | "payouts_enabled">,
+): Stripe.V2.Core.AccountCreateParams {
+  const firstName = provider.first_name?.trim();
+  const lastName = provider.last_name?.trim();
   const phone = toE164(provider.phone);
-  if (phone) individual.phone = phone;
-
   const siteUrl = publicSiteUrl();
 
   return {
-    type: "express",
-    country: "CA",
-    email: provider.email,
-    business_type: "individual",
-    individual,
-    business_profile: {
-      mcc: process.env.STRIPE_CONNECT_PROVIDER_MCC?.trim() || DEFAULT_PROVIDER_MCC,
-      ...(siteUrl ? { url: siteUrl } : {}),
-      product_description: "Services à domicile réalisés comme travailleur autonome via la plateforme Jobizy.",
+    contact_email: provider.email,
+    display_name: [firstName, lastName].filter(Boolean).join(" ") || provider.email,
+    dashboard: "express",
+    identity: {
+      country: "CA",
+      entity_type: "individual",
+      individual: {
+        email: provider.email,
+        relationship: { title: "Travailleur autonome" },
+        ...(firstName ? { given_name: firstName } : {}),
+        ...(lastName ? { surname: lastName } : {}),
+        ...(phone ? { phone } : {}),
+      },
     },
-    capabilities: { transfers: { requested: true } },
+    configuration: {
+      recipient: { capabilities: { stripe_balance: { stripe_transfers: { requested: true } } } },
+    },
+    defaults: {
+      currency: "cad",
+      locales: [provider.locale?.toLowerCase().startsWith("en") ? "en-CA" : "fr-CA"],
+      profile: {
+        ...(siteUrl ? { business_url: siteUrl } : {}),
+        product_description: "Services à domicile réalisés comme travailleur autonome via la plateforme Jobizy.",
+      },
+      responsibilities: { fees_collector: "application", losses_collector: "application" },
+    },
     metadata: { local_provider_profile_id: provider.id, local_user_id: provider.user_id },
   };
+}
+
+/** Crée le compte ; un numéro de téléphone refusé par Stripe est laissé à saisir au prestataire. */
+async function createIndividualAccount(stripe: Stripe, provider: ProviderRow) {
+  const params = buildIndividualAccountParams(provider);
+  try {
+    return await stripe.v2.core.accounts.create(params);
+  } catch (error) {
+    if (!(error instanceof Stripe.errors.StripeError) || error.code !== "phone_invalid") throw error;
+    delete params.identity?.individual?.phone;
+    return stripe.v2.core.accounts.create(params);
+  }
 }
 
 export function connectStatusFromAccount(account: Stripe.Account | null): ConnectStatus {
@@ -136,11 +164,16 @@ function logStripeError(action: string, providerId: string, error: unknown) {
   }
 }
 
+/** Codes Stripe (Accounts v2) qui demandent une action dans le tableau de bord de la plateforme. */
+const PLATFORM_SETUP_CODES =
+  /^(account_creation_(liability|requirement_collection|identity_verification|losses_collector)|account_create_activation_required|accounts_v2_access_blocked|non_connect_platform|platform_registration_required|connect_(identity_not_verified|profile_not_submitted)|cannot_create_)/;
+
 /** Refus dû aux réglages Connect de la plateforme : le prestataire ne peut rien y faire. */
 function isPlatformSetupError(error: unknown) {
   return (
     error instanceof Stripe.errors.StripeError &&
-    /platform-profile|losses|managing risk|responsibilit|signed up for connect|legacy `?type/i.test(error.message)
+    (PLATFORM_SETUP_CODES.test(error.code ?? "") ||
+      /platform-profile|losses|managing risk|responsibilit|signed up for connect|accounts v1/i.test(error.message))
   );
 }
 
@@ -231,7 +264,7 @@ export async function createProviderOnboardingLink(userId: string, urls: { refre
   let accountId = provider.stripe_account_id;
   try {
     if (!accountId) {
-      const account = await stripe.accounts.create(buildIndividualAccountParams(provider));
+      const account = await createIndividualAccount(stripe, provider);
       accountId = account.id;
       await execute(`UPDATE provider_profiles SET stripe_account_id = ?, payouts_enabled = 0, updated_at = NOW() WHERE id = ?`, [
         accountId,
@@ -245,12 +278,17 @@ export async function createProviderOnboardingLink(userId: string, urls: { refre
         await stripe.accounts.update(accountId, { business_type: "individual" }).catch(() => undefined);
       }
     }
-    const link = await stripe.accountLinks.create({
+    const link = await stripe.v2.core.accountLinks.create({
       account: accountId,
-      type: "account_onboarding",
-      collection_options: { fields: "currently_due" },
-      refresh_url: urls.refresh_url,
-      return_url: urls.return_url,
+      use_case: {
+        type: "account_onboarding",
+        account_onboarding: {
+          configurations: ["recipient"],
+          collection_options: { fields: "currently_due" },
+          refresh_url: urls.refresh_url,
+          return_url: urls.return_url,
+        },
+      },
     });
     return { url: link.url };
   } catch (error) {
