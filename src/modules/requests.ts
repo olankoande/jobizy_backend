@@ -1530,12 +1530,6 @@ export function requestsRouter() {
         // Annulation par le prestataire : remboursement intégral. Par le client : selon le délai réglé.
         const refundBps = isClient ? await clientCancellationRefundBps(missionRequest) : 10_000;
         await refundOrder(missionRequest.id, refundBps, isClient ? "annulation par le client" : "annulation par le prestataire", req.user!.id);
-        const retainedShare = (10_000 - refundBps) / 10_000;
-        const payout = Math.round(Number(mission.provider_payout_cents ?? 0) * retainedShare);
-        await execute(
-          `UPDATE missions SET provider_payout_cents = ?, payout_status = ? WHERE id = ?`,
-          [payout, payout > 0 ? "pending" : "cancelled", mission.id],
-        );
       }
 
       await writeAuditLog(

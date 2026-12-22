@@ -6,7 +6,7 @@
  * afin que le formulaire Stripe ne demande que l'identité de la personne, sans
  * numéro d'entreprise ni représentants.
  */
-import type Stripe from "stripe";
+import Stripe from "stripe";
 import { execute, queryOne } from "../core/db";
 import { ApiError } from "../core/errors";
 import { notifyUser } from "./orders";
@@ -106,6 +106,31 @@ export function connectStatusFromAccount(account: Stripe.Account | null): Connec
   };
 }
 
+/** Journalise le refus exact de Stripe (jamais de donnée personnelle ni de clé). */
+function logStripeError(action: string, providerId: string, error: unknown) {
+  if (error instanceof Stripe.errors.StripeError) {
+    console.error(`[connect] ${action} failed`, {
+      provider_profile_id: providerId,
+      type: error.type,
+      code: error.code,
+      param: error.param,
+      status: error.statusCode,
+      request_id: error.requestId,
+      message: error.message,
+    });
+  } else {
+    console.error(`[connect] ${action} failed`, { provider_profile_id: providerId, error });
+  }
+}
+
+/** Refus dû aux réglages Connect de la plateforme : le prestataire ne peut rien y faire. */
+function isPlatformSetupError(error: unknown) {
+  return (
+    error instanceof Stripe.errors.StripeError &&
+    /platform-profile|losses|managing risk|responsibilit|signed up for connect|legacy `?type/i.test(error.message)
+  );
+}
+
 async function loadProvider(userId: string) {
   const provider = await queryOne<ProviderRow>(
     `SELECT pp.id, pp.user_id, pp.stripe_account_id, pp.payouts_enabled,
@@ -173,7 +198,8 @@ export async function getProviderConnectStatus(userId: string) {
     const account = await getStripeClient().accounts.retrieve(provider.stripe_account_id);
     const status = (await syncConnectedAccount(account)) ?? connectStatusFromAccount(account);
     return { provider, status };
-  } catch {
+  } catch (error) {
+    logStripeError("account status", provider.id, error);
     // Stripe inaccessible : on renvoie la dernière valeur connue.
     return {
       provider,
@@ -216,8 +242,11 @@ export async function createProviderOnboardingLink(userId: string, urls: { refre
     return { url: link.url };
   } catch (error) {
     if (error instanceof ApiError) throw error;
-    const message = error instanceof Error ? error.message : "Erreur Stripe";
-    throw new ApiError(502, "STRIPE_CONNECT_FAILED", `Configuration des versements impossible : ${message}`);
+    logStripeError("onboarding", provider.id, error);
+    if (isPlatformSetupError(error)) {
+      throw new ApiError(503, "STRIPE_CONNECT_PLATFORM_SETUP", "Les versements ne sont pas encore ouverts. L'equipe Jobizy doit terminer leur configuration.");
+    }
+    throw new ApiError(502, "STRIPE_CONNECT_FAILED", "Configuration des versements impossible. Reessayez.");
   }
 }
 

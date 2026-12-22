@@ -351,6 +351,13 @@ export function ordersRouter() {
       if (!profile || profile.provider_status !== "active") {
         throw new ApiError(403, "PROVIDER_NOT_ACTIVE", "Le profil prestataire doit etre actif.");
       }
+      if (Number(profile.payouts_enabled) !== 1) {
+        // Le webhook account.updated a pu manquer : on vérifie l'état du compte chez Stripe avant de refuser.
+        const { status } = await getProviderConnectStatus(req.user!.id);
+        if (!status.payouts_enabled) {
+          throw new ApiError(403, "PAYOUTS_REQUIRED", "Activez vos versements avant d'accepter une commande.");
+        }
+      }
       const match = await queryOne<any>(
         `SELECT id FROM matches WHERE request_id = ? AND provider_profile_id = ? AND is_visible_to_provider = 1`,
         [requestRow.id, profile.id],

@@ -385,6 +385,10 @@ export function adminRouter() {
         ...(payload.status !== undefined ? { status: payload.status } : {}),
         ...(payload.dispute_opened !== undefined ? { dispute_opened: payload.dispute_opened ? 1 : 0 } : {}),
       });
+      // Sans date de fin, la tâche périodique ne verse jamais le prestataire.
+      if (payload.status === "terminee") {
+        await execute(`UPDATE missions SET completed_at = COALESCE(completed_at, NOW()) WHERE id = ?`, [missionId]);
+      }
       return ok(res, await queryOne(`SELECT * FROM missions WHERE id = ?`, [missionId]));
     }),
   );

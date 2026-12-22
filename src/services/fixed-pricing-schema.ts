@@ -158,10 +158,20 @@ async function runMigration() {
   await addColumn("missions", "stripe_transfer_id", "VARCHAR(255) NULL");
   await addColumn("missions", "payout_at", "DATETIME NULL");
   await addColumn("missions", "payout_error", "VARCHAR(500) NULL");
+  await addColumn("missions", "payout_attempts", "INT UNSIGNED NOT NULL DEFAULT 0");
+  await addColumn("missions", "payout_reversal_pending", "TINYINT(1) NOT NULL DEFAULT 0");
+  await addColumn("missions", "payout_dispute_hold", "TINYINT(1) NOT NULL DEFAULT 0");
 
   // ── Paiements ────────────────────────────────────────────────────────────
   await ensureEnumValues("payments", "payment_type", ["service_order", "client_subscription"], "NOT NULL");
   await addColumn("payments", "refunded_amount_cents", "INT UNSIGNED NOT NULL DEFAULT 0");
+  // Remboursement demandé mais pas encore confirmé par Stripe (réessayé par la tâche périodique).
+  await addColumn("payments", "refund_target_cents", "INT UNSIGNED NULL");
+  await addColumn("payments", "refund_reason", "VARCHAR(255) NULL");
+  await addColumn("payments", "refund_error", "VARCHAR(500) NULL");
+  await addColumn("payments", "refund_attempts", "INT UNSIGNED NOT NULL DEFAULT 0");
+  await addColumn("payments", "stripe_dispute_id", "VARCHAR(255) NULL");
+  await addColumn("payments", "stripe_dispute_status", "VARCHAR(50) NULL");
 
   // ── Prestataires : Stripe Connect et licences ────────────────────────────
   await addColumn("provider_profiles", "stripe_account_id", "VARCHAR(255) NULL");
