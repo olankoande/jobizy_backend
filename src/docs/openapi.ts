@@ -76,6 +76,10 @@ export const openApiSpec = {
     "/plans": { get: { tags: ["Subscriptions"], summary: "Lister les plans prestataires" } },
     "/subscriptions": { get: { tags: ["Subscriptions"], summary: "Lister mes abonnements" } },
     "/subscriptions/activate": { post: { tags: ["Subscriptions"], summary: "Activer ou changer un plan sans checkout integre" } },
+    "/receipts": { get: { tags: ["Receipts"], summary: "Lister mes recus de paiement, avec un lien PDF temporaire" } },
+    "/receipts/{id}/pdf": {
+      get: { tags: ["Receipts"], summary: "Telecharger un recu en PDF (lien signe ou session du proprietaire ; lang=fr-CA ou en-CA)" },
+    },
     "/reviews": {
       get: { tags: ["Reviews"], summary: "Lister les avis" },
       post: { tags: ["Reviews"], summary: "Creer un avis" },

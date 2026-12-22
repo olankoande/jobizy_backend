@@ -2,7 +2,6 @@ import cors from "cors";
 import express from "express";
 import helmet from "helmet";
 import morgan from "morgan";
-import path from "path";
 import swaggerUi from "swagger-ui-express";
 import { authOptional } from "./core/auth";
 import { pingDatabase } from "./core/db";
@@ -16,6 +15,7 @@ import { billingRouter } from "./modules/billing";
 import { catalogRouter } from "./modules/catalog";
 import { ordersRouter } from "./modules/orders";
 import { providersRouter } from "./modules/providers";
+import { receiptsRouter } from "./modules/receipts";
 import { referralsRouter } from "./modules/referrals";
 import { requestsRouter } from "./modules/requests";
 import { webhooksRouter } from "./modules/webhooks";
@@ -56,8 +56,6 @@ export function createApp() {
       credentials: allowCredentials,
     }),
   );
-  // Serve generated invoice PDFs
-  app.use("/static/invoices", express.static(path.resolve(process.cwd(), "storage", "invoices")));
   // Raw body required for Stripe webhook signature verification — must be registered before express.json()
   app.use("/api/v1/webhooks/stripe", express.raw({ type: "application/json" }));
   // Les uploads d'images de l'admin arrivent en base64 : limite plus haute sur cette route seulement.
@@ -88,6 +86,8 @@ export function createApp() {
   app.use("/api/v1", catalogRouter());
   app.use("/api/v1", providersRouter());
   app.use("/api/v1", ordersRouter());
+  // Liens PDF signés, ouverts sans session : avant requestsRouter, comme le webhook.
+  app.use("/api/v1", receiptsRouter());
   // Stripe calls the webhook without a session: it must be mounted before
   // requestsRouter, whose router-level authRequired applies to every later router.
   app.use("/api/v1", webhooksRouter());

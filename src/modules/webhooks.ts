@@ -5,7 +5,7 @@ import { execute, hasColumn, query, queryOne, withTransaction } from "../core/db
 import { ApiError } from "../core/errors";
 import { asyncHandler, ok } from "../core/http";
 import { sendEventEmail } from "../services/email";
-import { createInvoiceForPayment } from "../services/invoice";
+import { issueReceipt } from "../services/receipt";
 import { createInAppNotification, publishRequest } from "../services/request-publication";
 import { getStripeClient, getStripeConnectWebhookSecret, getStripeWebhookSecret } from "../services/stripe";
 import { createId } from "../core/store";
@@ -201,12 +201,16 @@ async function handlePaymentIntentSucceeded(paymentIntent: Stripe.PaymentIntent)
     return;
   }
 
-  // Guard: avoid double-processing if checkout.session.completed already handled this payment
-  const alreadyPaid = payment.status === "paid";
-
-  let invoice: any = null;
+  let alreadyPaid = false;
 
   await withTransaction(async (connection) => {
+    // Verrou : payment_intent.succeeded et checkout.session.completed arrivent presque en meme temps.
+    const [lockedRows] = await connection.query<any[]>(`SELECT status FROM payments WHERE id = ? FOR UPDATE`, [payment.id]);
+    const currentStatus = (lockedRows as any[])[0]?.status;
+    // Un evenement rejoue ne doit pas remettre « paid » un paiement deja rembourse.
+    alreadyPaid = ["paid", "partially_refunded", "refunded"].includes(currentStatus);
+    if (alreadyPaid) return;
+
     await connection.execute(
       `UPDATE payments
           SET status = 'paid',
@@ -216,16 +220,6 @@ async function handlePaymentIntentSucceeded(paymentIntent: Stripe.PaymentIntent)
         WHERE id = ?`,
       [paymentIntent.id, payment.id],
     );
-
-    invoice = await createInvoiceForPayment(connection, {
-      paymentId: payment.id,
-      userId: payment.user_id,
-      subtotalCents: payment.amount_cents,
-      taxCents: payment.tax_amount_cents,
-      totalCents: payment.total_amount_cents,
-      currency: payment.currency,
-      billingName: null,
-    });
 
     if (payment.related_entity_type === "request" && payment.related_entity_id) {
       const [requestRows] = await connection.query<any[]>(
@@ -240,52 +234,20 @@ async function handlePaymentIntentSucceeded(paymentIntent: Stripe.PaymentIntent)
     }
   });
 
-  if (alreadyPaid) {
-    return;
-  }
-
-  const fmt = new Intl.NumberFormat("fr-CA", { style: "currency", currency: payment.currency ?? "CAD" });
-  const montant = fmt.format((payment.total_amount_cents ?? payment.amount_cents ?? 0) / 100);
-  const generatedInvoice: any = invoice;
-  const receiptLine = generatedInvoice
-    ? `\n\nRecu n° ${generatedInvoice.invoice_number} joint en piece attachee.`
-    : "";
-
-  await createInAppNotification(
-    null,
-    payment.user_id,
-    "request_publication_payment_succeeded",
-    "Paiement de publication confirme",
-    `Le paiement de publication de votre demande (${montant}) a bien ete confirme. Votre demande est maintenant publiee.`,
-  );
-
-  // Email unique : confirmation + statut publié + reçu PDF joint
-  await sendEventEmail({
-    userId: payment.user_id,
-    type: "request_publication_payment_succeeded",
-    title: "Paiement de publication confirme",
-    body: `Le paiement de publication de votre demande a bien ete confirme.\n\nMontant regle : ${montant}\n\nVotre demande est maintenant publiee et visible par les prestataires.${receiptLine}`,
-    ...(generatedInvoice ? {
-      attachments: [
-        {
-          filename: `${generatedInvoice.invoice_number}.pdf`,
-          path: generatedInvoice.pdf_path ?? undefined,
-          url: generatedInvoice.pdf_url ?? undefined,
-          contentType: "application/pdf",
-        },
-      ],
-    } : {}),
-  });
-
-  if (generatedInvoice) {
+  if (!alreadyPaid) {
+    const fmt = new Intl.NumberFormat("fr-CA", { style: "currency", currency: payment.currency ?? "CAD" });
+    const montant = fmt.format((payment.total_amount_cents ?? payment.amount_cents ?? 0) / 100);
     await createInAppNotification(
       null,
       payment.user_id,
-      "invoice_available",
-      "Recu disponible",
-      `Votre recu ${generatedInvoice.invoice_number} est disponible.`,
+      "request_publication_payment_succeeded",
+      "Paiement de publication confirme",
+      `Le paiement de publication de votre demande (${montant}) a bien ete confirme. Votre demande est maintenant publiee.`,
     );
   }
+
+  // Courriel unique : confirmation du paiement et reçu PDF.
+  await issueReceipt(payment.id);
 }
 
 async function hasProcessedStripeEvent(eventId: string) {
@@ -504,8 +466,8 @@ async function handleSubscriptionInvoicePaid(rawInvoice: StripeInvoiceCompat, kn
   ));
   const isFirstPayment = !hasPreviousPaidPayment;
 
-  let invoiceRecord: any = null;
   let createdPayment = false;
+  let paidPaymentId = "";
   const invoiceTax = invoiceTaxCents(invoice);
   const subtotalCents = invoice.subtotal ?? Math.max((invoice.total ?? 0) - (invoiceTax ?? 0), 0);
   const taxCents = invoiceTax ?? Math.max((invoice.total ?? 0) - subtotalCents, 0);
@@ -524,6 +486,7 @@ async function handleSubscriptionInvoicePaid(rawInvoice: StripeInvoiceCompat, kn
     );
     const existingPayment = (paymentRows as any[])[0] ?? null;
     const paymentId = existingPayment?.id ?? createId("pay");
+    paidPaymentId = paymentId;
     const paidAtUnix = invoice.status_transitions?.paid_at ?? null;
 
     if (existingPayment) {
@@ -581,16 +544,6 @@ async function handleSubscriptionInvoicePaid(rawInvoice: StripeInvoiceCompat, kn
       );
     }
 
-    invoiceRecord = await createInvoiceForPayment(connection, {
-      paymentId,
-      userId: localSubscription.user_id,
-      subtotalCents,
-      taxCents,
-      totalCents,
-      currency: (invoice.currency ?? "cad").toUpperCase(),
-      billingName: invoice.customer_name ?? null,
-    });
-
     if (currentPeriodEnd != null) {
       await connection.execute(
         `UPDATE subscriptions
@@ -609,44 +562,15 @@ async function handleSubscriptionInvoicePaid(rawInvoice: StripeInvoiceCompat, kn
     const fmt = new Intl.NumberFormat("fr-CA", { style: "currency", currency: planCurrency.toUpperCase() });
     const montant = fmt.format(totalCents / 100);
     const planName = planInfo?.name ? ` — formule ${planInfo.name}` : "";
-    const receiptLine = invoiceRecord
-      ? `\n\nRecu n° ${invoiceRecord.invoice_number} joint en piece attachee.`
-      : "";
     const notifBody = isFirstPayment
       ? `Votre abonnement est maintenant actif${planName}. Montant regle : ${montant}. Bienvenue !`
       : `Votre paiement d'abonnement a bien ete confirme${planName}. Montant regle : ${montant}.`;
 
     await createInAppNotification(null, localSubscription.user_id, notifType, notifTitle, notifBody);
-
-    // Email unique : confirmation + recu PDF en piece jointe
-    await sendEventEmail({
-      userId: localSubscription.user_id,
-      type: notifType,
-      title: notifTitle,
-      body: `${notifBody}${receiptLine}`,
-      ...(invoiceRecord ? {
-        attachments: [
-          {
-            filename: `${invoiceRecord.invoice_number}.pdf`,
-            path: invoiceRecord.pdf_path ?? undefined,
-            url: invoiceRecord.pdf_url ?? undefined,
-            contentType: "application/pdf",
-          },
-        ],
-      } : {}),
-    });
   }
 
-  // Notification in-app pour la disponibilite du recu (une seule fois par paiement)
-  if (invoiceRecord && createdPayment) {
-    await createInAppNotification(
-      null,
-      localSubscription.user_id,
-      "invoice_available",
-      "Recu disponible",
-      `Votre recu ${invoiceRecord.invoice_number} est disponible.`,
-    );
-  }
+  // Courriel unique : confirmation du paiement et reçu PDF.
+  await issueReceipt(paidPaymentId);
 }
 
 const reconcileThrottle = new Map<string, number>();

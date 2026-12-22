@@ -12,9 +12,9 @@ import { ApiError } from "../core/errors";
 import { createId } from "../core/store";
 import { sendEventEmail } from "./email";
 import { ensureFixedPricingSchema } from "./fixed-pricing-schema";
-import { createInvoiceForPayment } from "./invoice";
 import { getPricingSettings } from "./pricing";
 import { sendPushToUser } from "./push";
+import { issueReceipt } from "./receipt";
 import { writeAuditLog } from "./request-publication";
 import { getStripeClient } from "./stripe";
 
@@ -103,7 +103,6 @@ export async function finalizeOrderPayment(paymentId: string, knownSession?: Str
   }
 
   const settings = await getPricingSettings();
-  let invoice: any = null;
   const outcome = await withTransaction(async (connection) => {
     const [lockedRows] = await connection.query<any[]>(`SELECT * FROM payments WHERE id = ? FOR UPDATE`, [payment.id]);
     const locked = (lockedRows as any[])[0];
@@ -126,15 +125,6 @@ export async function finalizeOrderPayment(paymentId: string, knownSession?: Str
         `UPDATE requests SET tax_cents = ?, total_cents = ?, updated_at = NOW() WHERE id = ?`,
         [taxCents, totalCents, requestRow.id],
       );
-      invoice = await createInvoiceForPayment(connection, {
-        paymentId: locked.id,
-        userId: locked.user_id,
-        subtotalCents: Number(locked.amount_cents),
-        taxCents,
-        totalCents,
-        currency: locked.currency,
-        billingName: null,
-      });
     }
 
     if (requestRow.status !== "payment_pending") {
@@ -160,17 +150,11 @@ export async function finalizeOrderPayment(paymentId: string, knownSession?: Str
       "Reservation confirmee",
       `${fresh.title} : paiement recu. Les prestataires disponibles vont se manifester, vous choisirez celui qui vous convient.`,
     );
-    return { published: true, requestId: requestRow.id, matches, clientUserId: fresh.client_user_id, title: fresh.title };
+    return { published: true, requestId: requestRow.id, matches };
   });
 
-  if (outcome.published && outcome.clientUserId) {
-    void sendEventEmail({
-      userId: outcome.clientUserId,
-      type: "request_published",
-      title: "Reservation confirmee",
-      body: `Votre paiement pour « ${outcome.title} » est confirme.\n\nLes prestataires disponibles de votre zone vont se manifester. Vous choisirez celui qui vous convient depuis votre espace. Sans choix sous ${settings.selection_window_hours} h, la commande est annulee et remboursee.${invoice?.invoice_number ? `\n\nRecu n° ${invoice.invoice_number}.` : ""}`,
-    });
-  }
+  // Un seul courriel au client : confirmation de la réservation et reçu.
+  void issueReceipt(payment.id);
   return outcome;
 }
 

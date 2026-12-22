@@ -26,6 +26,8 @@ ENV NODE_ENV=production
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=build /app/package.json ./package.json
 COPY --from=build /app/dist ./dist
+# Logo imprimé sur les reçus PDF
+COPY --from=build /app/assets/brand ./assets/brand
 
 RUN mkdir -p storage tmp && chown -R node:node /app
 
