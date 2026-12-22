@@ -17,6 +17,9 @@ import { ApiError } from "../core/errors";
 import { notifyUser } from "./orders";
 import { getStripeClient } from "./stripe";
 
+/** Code d'activité Stripe : « Services personnels divers ». Modifiable par variable d'environnement. */
+const DEFAULT_PROVIDER_MCC = "7299";
+
 export type ConnectStatus = {
   connected: boolean;
   business_type: string | null;
@@ -164,6 +167,18 @@ function logStripeError(action: string, providerId: string, error: unknown) {
   }
 }
 
+/**
+ * Renseigne le secteur d'activité pour que le formulaire Stripe ne le demande pas au prestataire.
+ * Passe par l'API v1 : en v2 ce code appartient à la configuration `merchant`, que ces comptes
+ * n'ont pas. Un refus n'est pas bloquant : Stripe posera simplement la question.
+ */
+async function prefillIndustry(stripe: Stripe, accountId: string, providerId: string) {
+  const mcc = process.env.STRIPE_CONNECT_PROVIDER_MCC?.trim() || DEFAULT_PROVIDER_MCC;
+  await stripe.accounts
+    .update(accountId, { business_profile: { mcc } })
+    .catch((error) => logStripeError("industry prefill", providerId, error));
+}
+
 /** Codes Stripe (Accounts v2) qui demandent une action dans le tableau de bord de la plateforme. */
 const PLATFORM_SETUP_CODES =
   /^(account_creation_(liability|requirement_collection|identity_verification|losses_collector)|account_create_activation_required|accounts_v2_access_blocked|non_connect_platform|platform_registration_required|connect_(identity_not_verified|profile_not_submitted)|cannot_create_)/;
@@ -270,12 +285,16 @@ export async function createProviderOnboardingLink(userId: string, urls: { refre
         accountId,
         provider.id,
       ]);
+      await prefillIndustry(stripe, accountId, provider.id);
     } else {
       // Comptes créés avant ce changement : on les passe en particulier tant que
       // l'onboarding n'est pas terminé (Stripe refuse ensuite de modifier le type).
       const account = await stripe.accounts.retrieve(accountId);
       if (account.business_type !== "individual" && !account.details_submitted) {
         await stripe.accounts.update(accountId, { business_type: "individual" }).catch(() => undefined);
+      }
+      if (!account.business_profile?.mcc && !account.details_submitted) {
+        await prefillIndustry(stripe, accountId, provider.id);
       }
     }
     const link = await stripe.v2.core.accountLinks.create({
