@@ -155,11 +155,13 @@ export function billingRouter() {
         metadata: {
           local_subscription_id: subscriptionId,
           user_id: userId,
+          locale,
         },
         subscription_data: {
           metadata: {
             local_subscription_id: subscriptionId,
             user_id: userId,
+            locale,
           },
         },
       });

@@ -7,6 +7,7 @@ import { startReminders } from "./services/reminders";
 import { ensureReferralSchema } from "./services/referral";
 import { ensureFixedPricingSchema } from "./services/fixed-pricing-schema";
 import { ensureCatalogI18nSchema } from "./services/catalog-i18n";
+import { ensureReceiptSchema } from "./services/receipt-schema";
 import { ensureSubscriptionSchema } from "./services/subscription-schema";
 
 function warnMisconfig() {
@@ -26,7 +27,7 @@ function warnMisconfig() {
 
 async function runStartupMigrations(attempt = 1): Promise<void> {
   try {
-    await Promise.all([ensureAdminAccessSchema(), ensureReferralSchema(), ensureFixedPricingSchema(), ensureSubscriptionSchema(), ensurePasswordHashColumn()]);
+    await Promise.all([ensureAdminAccessSchema(), ensureReferralSchema(), ensureFixedPricingSchema(), ensureSubscriptionSchema(), ensureReceiptSchema(), ensurePasswordHashColumn()]);
     await ensureCatalogI18nSchema();
     console.log("[startup] schema checks done");
   } catch (error) {

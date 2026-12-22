@@ -1,6 +1,4 @@
-import fs from "fs";
 import fsp from "fs/promises";
-import path from "path";
 import { PoolConnection } from "mysql2/promise";
 import nodemailer, { Transporter } from "nodemailer";
 import { ApiError } from "../core/errors";
@@ -17,6 +15,8 @@ type EventEmailPayload = {
   locale?: string;
   role?: "client" | "provider";
   connection?: PoolConnection | null;
+  /** Courriel deja mis en forme (ex. recu de paiement) : remplace le modele associe au type. */
+  content?: { subject: string; text: string; html: string };
   attachments?: Array<{
     filename: string;
     path?: string;
@@ -140,15 +140,6 @@ async function sendViaResendApi(input: {
               };
             }
 
-            const fallbackPath = path.resolve(process.cwd(), "storage", "invoices", attachment.filename);
-            if (fs.existsSync(fallbackPath)) {
-              const fileBuffer = await fsp.readFile(fallbackPath);
-              return {
-                filename: attachment.filename,
-                content: fileBuffer.toString("base64"),
-              };
-            }
-
             return null;
           }),
         ).then((items) => items.filter((item): item is { filename: string; content: string } => item !== null))
@@ -181,12 +172,9 @@ async function sendViaResendApi(input: {
 function resolveEmailCategory(type: string): EmailCategory {
   switch (type) {
     // Mandatory financial notifications — never suppressed by preferences
-    case "subscription_renewed":
-    case "invoice_available":
-    case "request_publication_payment_succeeded":
+    case "payment_receipt":
     case "request_publication_payment_failed":
       return "always";
-    case "subscription_created":
     case "subscription_past_due":
     case "subscription_cancelled":
     case "subscription_expired":
@@ -327,7 +315,7 @@ function formatRecipientName(user: UserWithPreferences) {
   return fullName || user.email;
 }
 
-function escapeHtml(value: string) {
+export function escapeHtml(value: string) {
   return value
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
@@ -403,21 +391,6 @@ function buildEmailContent(type: string, user: UserWithPreferences, title: strin
   const messagesUrl = role === "provider" ? `${pro}/messages` : `${app}/messages`;
 
   switch (type) {
-    case "request_publication_payment_succeeded":
-      return {
-        subject: "Paiement confirme pour votre demande Jobizy",
-        text: `Bonjour ${recipient},\n\nLe paiement de publication de votre demande a bien ete confirme.\n\n${body}\n\nVous pouvez suivre votre demande ici : ${app}/demandes\n\nL'equipe Jobizy`,
-        html: buildEmailHtml({
-          eyebrow: "Confirmation de paiement",
-          title: "Votre demande est prete a avancer",
-          lead: `Bonjour ${recipient}, le paiement de publication a bien ete confirme.`,
-          body: `${body}\n\nVotre demande va maintenant pouvoir suivre son parcours normal sur Jobizy.`,
-          ctaLabel: "Voir ma demande",
-          ctaUrl: `${app}/demandes`,
-          accent: "#b45309",
-          statusLabel: "Paiement confirme",
-        }),
-      };
     case "request_publication_payment_failed":
       return {
         subject: "Echec du paiement de publication Jobizy",
@@ -431,51 +404,6 @@ function buildEmailContent(type: string, user: UserWithPreferences, title: strin
           ctaUrl: `${app}/demandes`,
           accent: "#dc2626",
           statusLabel: "Echec du paiement",
-        }),
-      };
-    case "subscription_created":
-      return {
-        subject: "Confirmation de votre abonnement Jobizy",
-        text: `Bonjour ${recipient},\n\nVotre abonnement Jobizy est maintenant actif.\n\n${body}\n\nVous pouvez suivre votre abonnement ici : ${pro}/abonnement\n\nL'equipe Jobizy`,
-        html: buildEmailHtml({
-          eyebrow: "Abonnement active",
-          title: "Bienvenue dans votre nouvel abonnement",
-          lead: `Bonjour ${recipient}, votre abonnement Jobizy est maintenant actif.`,
-          body: `${body}\n\nVotre espace est pret et votre formule est bien prise en compte.`,
-          ctaLabel: "Ouvrir mon abonnement",
-          ctaUrl: `${pro}/abonnement`,
-          accent: "#0f766e",
-          statusLabel: "Abonnement actif",
-        }),
-      };
-    case "subscription_renewed":
-      return {
-        subject: "Renouvellement de votre abonnement Jobizy",
-        text: `Bonjour ${recipient},\n\nLe paiement de renouvellement de votre abonnement a bien ete confirme.\n\n${body}\n\nVous pouvez suivre votre abonnement ici : ${pro}/abonnement\n\nL'equipe Jobizy`,
-        html: buildEmailHtml({
-          eyebrow: "Renouvellement confirme",
-          title: "Votre formule continue sans interruption",
-          lead: `Bonjour ${recipient}, le renouvellement de votre abonnement a bien ete confirme.`,
-          body: `${body}\n\nVotre acces reste actif et votre espace continue de fonctionner normalement.`,
-          ctaLabel: "Consulter mon abonnement",
-          ctaUrl: `${pro}/abonnement`,
-          accent: "#0f766e",
-          statusLabel: "Renouvellement valide",
-        }),
-      };
-    case "invoice_available":
-      return {
-        subject: "Votre recu Jobizy est disponible",
-        text: `Bonjour ${recipient},\n\n${body}\n\nVous pouvez aussi retrouver vos factures dans Jobizy : ${pro}/abonnement\n\nL'equipe Jobizy`,
-        html: buildEmailHtml({
-          eyebrow: "Facture disponible",
-          title: "Votre recu est pret",
-          lead: `Bonjour ${recipient}, votre justificatif de paiement est disponible.`,
-          body: `${body}\n\nLe PDF est joint a cet email lorsque disponible, et reste aussi accessible depuis votre espace Jobizy.`,
-          ctaLabel: "Voir mes factures",
-          ctaUrl: `${pro}/abonnement`,
-          accent: "#1d4ed8",
-          statusLabel: "Recu joint",
         }),
       };
     case "quote_received":
@@ -710,7 +638,7 @@ function buildEmailContent(type: string, user: UserWithPreferences, title: strin
   }
 }
 
-export async function sendEventEmail({ userId, type, title, body, locale, role, connection, attachments }: EventEmailPayload) {
+export async function sendEventEmail({ userId, type, title, body, locale, role, connection, content: prebuilt, attachments }: EventEmailPayload) {
   const user = await loadUserWithPreferences(userId, connection);
   if (!user?.email) {
     return false;
@@ -726,7 +654,7 @@ export async function sendEventEmail({ userId, type, title, body, locale, role, 
 
   const fromEmail = process.env.EMAIL_FROM ?? process.env.MAIL_FROM_EMAIL ?? "no-reply@jobizy.local";
   const fromName = process.env.MAIL_FROM_NAME ?? "Jobizy";
-  const content = buildEmailContent(type, user, title, body, locale ?? "fr-CA", role);
+  const content = prebuilt ?? buildEmailContent(type, user, title, body, locale ?? "fr-CA", role);
   const provider = getEmailProvider();
 
   try {

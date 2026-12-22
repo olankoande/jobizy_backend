@@ -7,6 +7,7 @@ import { ApiError } from "../core/errors";
 import { asyncHandler, created, ok } from "../core/http";
 import { createId } from "../core/store";
 import { sendEventEmail } from "../services/email";
+import { issueReceipt } from "../services/receipt";
 import {
   ensurePushSubscriptionsTable,
   getVapidPublicKey,
@@ -728,6 +729,7 @@ export function requestsRouter() {
         metadata: {
           local_request_id: requestId,
           user_id: req.user!.id,
+          locale,
         },
       });
 
@@ -806,6 +808,7 @@ export function requestsRouter() {
           [paymentIntentId, payment.id],
         );
       }
+      void issueReceipt(payment.id);
 
       // Paiement confirmé — on publie la demande
       const settings = await getPlatformSettings();
@@ -1915,11 +1918,13 @@ export function requestsRouter() {
         metadata: {
           local_subscription_id: subscriptionId,
           user_id: req.user!.id,
+          locale: checkoutLocale,
         },
         subscription_data: {
           metadata: {
             local_subscription_id: subscriptionId,
             user_id: req.user!.id,
+            locale: checkoutLocale,
           },
         },
       });

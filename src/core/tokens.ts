@@ -8,6 +8,8 @@ const DEV_FALLBACK_REFRESH = "jobizy-dev-only-refresh-secret-not-for-production"
 
 type TokenType = "access" | "refresh";
 
+const RECEIPT_TOKEN_TYPE = "receipt";
+
 type JobizyTokenPayload = {
   sub: string;
   typ: TokenType;
@@ -85,6 +87,26 @@ export function verifyAccessToken(token: string) {
 
 export function verifyRefreshToken(token: string) {
   return verify(token, "refresh");
+}
+
+/** Lien temporaire vers un seul reçu : ce jeton ne donne accès à rien d'autre. */
+export function signReceiptToken(receiptId: string, expiresIn: "12h" | "30d") {
+  return jwt.sign({ typ: RECEIPT_TOKEN_TYPE }, secretFor("access"), {
+    algorithm: "HS256",
+    expiresIn,
+    issuer: ISSUER,
+    subject: receiptId,
+  });
+}
+
+export function verifyReceiptToken(token: string): string | null {
+  try {
+    const payload = jwt.verify(token, secretFor("access"), { algorithms: ["HS256"], issuer: ISSUER });
+    if (typeof payload !== "object" || payload.typ !== RECEIPT_TOKEN_TYPE) return null;
+    return payload.sub ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /** Response shape kept identical to the previous one so the web and admin clients keep working. */

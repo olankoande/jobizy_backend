@@ -224,7 +224,7 @@ export function ordersRouter() {
           cancel_url: cancelUrl,
           ...(settings.stripe_tax_enabled ? { automatic_tax: { enabled: true }, billing_address_collection: "required" as const } : {}),
           payment_intent_data: { transfer_group: `request_${requestId}`, metadata: { local_request_id: requestId } },
-          metadata: { local_request_id: requestId, user_id: req.user!.id, kind: "service_order" },
+          metadata: { local_request_id: requestId, user_id: req.user!.id, kind: "service_order", locale },
         });
       } catch (error) {
         await execute(`UPDATE requests SET status = 'cancelled', updated_at = NOW() WHERE id = ?`, [requestId]);

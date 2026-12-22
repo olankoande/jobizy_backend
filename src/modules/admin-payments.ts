@@ -13,6 +13,7 @@ import { asyncHandler, ok } from "../core/http";
 import { ensureFixedPricingSchema } from "../services/fixed-pricing-schema";
 import { connectStatusFromAccount } from "../services/stripe-connect";
 import { getStripeClient } from "../services/stripe";
+import { receiptPdfUrl } from "../services/receipt";
 
 const PAYMENT_STATUSES = ["pending", "paid", "failed", "refunded", "partially_refunded"];
 const PAYMENT_TYPES = ["service_order", "request_publication", "provider_subscription", "client_subscription"];
@@ -38,6 +39,11 @@ function pageParams(req: { query: Record<string, unknown> }) {
 function stripeDashboardBase() {
   const testMode = (process.env.STRIPE_SECRET_KEY ?? "").startsWith("sk_test");
   return testMode ? "https://dashboard.stripe.com/test" : "https://dashboard.stripe.com";
+}
+
+/** Le PDF est reconstruit à la demande : le lien enregistré avec les anciens reçus n'est plus utilisé. */
+function withReceiptUrl(row: any) {
+  return { ...row, invoice_pdf_url: row.invoice_id ? receiptPdfUrl(row.invoice_id, "fr-CA") : null };
 }
 
 const PAYMENT_FROM = `
@@ -196,7 +202,7 @@ export function adminPaymentsRouter() {
                   p.refunded_amount_cents, p.currency, p.provider, p.provider_payment_intent_id,
                   p.related_entity_type, p.related_entity_id, p.paid_at, p.created_at,
                   u.email AS user_email, TRIM(CONCAT(COALESCE(u.first_name, ''), ' ', COALESCE(u.last_name, ''))) AS user_name,
-                  i.invoice_number, i.pdf_url AS invoice_pdf_url,
+                  i.invoice_number, i.id AS invoice_id,
                   COALESCE(r.title, pl.name) AS related_label
            ${PAYMENT_FROM}${whereSql}
            ORDER BY COALESCE(p.paid_at, p.created_at) DESC
@@ -205,7 +211,7 @@ export function adminPaymentsRouter() {
         ),
         queryOne<{ total: number }>(`SELECT COUNT(*) AS total ${PAYMENT_FROM}${whereSql}`, params),
       ]);
-      return ok(res, rows, { page, limit, total: Number(count?.total ?? 0) });
+      return ok(res, rows.map(withReceiptUrl), { page, limit, total: Number(count?.total ?? 0) });
     }),
   );
 
@@ -217,7 +223,7 @@ export function adminPaymentsRouter() {
       await ensureFixedPricingSchema();
       const payment = await queryOne<any>(
         `SELECT p.*, u.email AS user_email, u.first_name AS user_first_name, u.last_name AS user_last_name, u.phone AS user_phone,
-                i.invoice_number, i.pdf_url AS invoice_pdf_url, i.issued_at AS invoice_issued_at
+                i.invoice_number, i.id AS invoice_id, i.issued_at AS invoice_issued_at
            FROM payments p
            JOIN users u ON u.id = p.user_id
            LEFT JOIN invoices i ON i.payment_id = p.id
@@ -271,7 +277,7 @@ export function adminPaymentsRouter() {
 
       const base = stripeDashboardBase();
       return ok(res, {
-        payment,
+        payment: withReceiptUrl(payment),
         request,
         mission,
         subscription,
