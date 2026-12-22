@@ -4,7 +4,8 @@
  * Les prestataires sont toujours des particuliers (travailleurs autonomes), jamais
  * des entreprises : chaque compte connecté est créé avec `business_type: "individual"`
  * afin que le formulaire Stripe ne demande que l'identité de la personne, sans
- * numéro d'entreprise ni représentants.
+ * numéro d'entreprise ni représentants. Le site web et le titre du poste, que Stripe exige
+ * aussi des particuliers, sont préremplis pour ne pas dérouter le prestataire.
  */
 import Stripe from "stripe";
 import { execute, queryOne } from "../core/db";
@@ -54,13 +55,24 @@ export function toE164(phone: string | null | undefined) {
   return null;
 }
 
+/** Page publique de Jobizy donnée à Stripe comme site du prestataire (absente en développement local). */
+function publicSiteUrl() {
+  const url = (process.env.FRONTEND_URL ?? "").trim().replace(/\/+$/, "");
+  return url.startsWith("https://") ? url : null;
+}
+
 /** Paramètres de création d'un compte Express pour un particulier au Canada. */
 export function buildIndividualAccountParams(provider: Omit<ProviderRow, "stripe_account_id" | "payouts_enabled">): Stripe.AccountCreateParams {
-  const individual: Stripe.AccountCreateParams.Individual = { email: provider.email };
+  const individual: Stripe.AccountCreateParams.Individual = {
+    email: provider.email,
+    relationship: { title: "Travailleur autonome" },
+  };
   if (provider.first_name?.trim()) individual.first_name = provider.first_name.trim();
   if (provider.last_name?.trim()) individual.last_name = provider.last_name.trim();
   const phone = toE164(provider.phone);
   if (phone) individual.phone = phone;
+
+  const siteUrl = publicSiteUrl();
 
   return {
     type: "express",
@@ -70,6 +82,7 @@ export function buildIndividualAccountParams(provider: Omit<ProviderRow, "stripe
     individual,
     business_profile: {
       mcc: process.env.STRIPE_CONNECT_PROVIDER_MCC?.trim() || DEFAULT_PROVIDER_MCC,
+      ...(siteUrl ? { url: siteUrl } : {}),
       product_description: "Services à domicile réalisés comme travailleur autonome via la plateforme Jobizy.",
     },
     capabilities: { transfers: { requested: true } },
