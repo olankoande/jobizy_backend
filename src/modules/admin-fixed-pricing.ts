@@ -232,7 +232,7 @@ export function adminFixedPricingRouter() {
       if (!mission) throw new ApiError(404, "MISSION_NOT_FOUND", "Mission introuvable.");
       const allowed = blocked ? mission.payout_status === "pending" : mission.payout_status === "blocked";
       if (!allowed) throw new ApiError(409, "PAYOUT_STATE_INVALID", "Ce versement ne peut pas changer d'etat.");
-      await execute(`UPDATE missions SET payout_status = ?, updated_at = NOW() WHERE id = ?`, [blocked ? "blocked" : "pending", missionId]);
+      await execute(`UPDATE missions SET payout_status = ?, payout_dispute_hold = 0, updated_at = NOW() WHERE id = ?`, [blocked ? "blocked" : "pending", missionId]);
       await writeAuditLog(null, req.user!.id, "mission", missionId, blocked ? "payout_blocked" : "payout_unblocked", null, req.ip ?? null);
       return ok(res, await queryOne(`SELECT id, payout_status FROM missions WHERE id = ?`, [missionId]));
     }),
@@ -247,7 +247,11 @@ export function adminFixedPricingRouter() {
         throw new ApiError(400, "REFUND_PERCENT_INVALID", "Pourcentage de remboursement invalide.");
       }
       const reason = String((req.body as { reason?: string })?.reason ?? "remboursement par l'equipe Jobizy").slice(0, 200);
-      return ok(res, await refundOrder(String(req.params.id), Math.round(percent * 100), reason, req.user!.id));
+      const refund = await refundOrder(String(req.params.id), Math.round(percent * 100), reason, req.user!.id);
+      if (refund.pending) {
+        throw new ApiError(502, "REFUND_PENDING", `Stripe a refuse le remboursement, il sera retente automatiquement : ${refund.error}`);
+      }
+      return ok(res, refund);
     }),
   );
 

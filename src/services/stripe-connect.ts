@@ -4,9 +4,10 @@
  * Les prestataires sont toujours des particuliers (travailleurs autonomes), jamais
  * des entreprises : chaque compte connecté est créé avec `business_type: "individual"`
  * afin que le formulaire Stripe ne demande que l'identité de la personne, sans
- * numéro d'entreprise ni représentants.
+ * numéro d'entreprise ni représentants. Le site web et le titre du poste, que Stripe exige
+ * aussi des particuliers, sont préremplis pour ne pas dérouter le prestataire.
  */
-import type Stripe from "stripe";
+import Stripe from "stripe";
 import { execute, queryOne } from "../core/db";
 import { ApiError } from "../core/errors";
 import { notifyUser } from "./orders";
@@ -54,13 +55,24 @@ export function toE164(phone: string | null | undefined) {
   return null;
 }
 
+/** Page publique de Jobizy donnée à Stripe comme site du prestataire (absente en développement local). */
+function publicSiteUrl() {
+  const url = (process.env.FRONTEND_URL ?? "").trim().replace(/\/+$/, "");
+  return url.startsWith("https://") ? url : null;
+}
+
 /** Paramètres de création d'un compte Express pour un particulier au Canada. */
 export function buildIndividualAccountParams(provider: Omit<ProviderRow, "stripe_account_id" | "payouts_enabled">): Stripe.AccountCreateParams {
-  const individual: Stripe.AccountCreateParams.Individual = { email: provider.email };
+  const individual: Stripe.AccountCreateParams.Individual = {
+    email: provider.email,
+    relationship: { title: "Travailleur autonome" },
+  };
   if (provider.first_name?.trim()) individual.first_name = provider.first_name.trim();
   if (provider.last_name?.trim()) individual.last_name = provider.last_name.trim();
   const phone = toE164(provider.phone);
   if (phone) individual.phone = phone;
+
+  const siteUrl = publicSiteUrl();
 
   return {
     type: "express",
@@ -70,6 +82,7 @@ export function buildIndividualAccountParams(provider: Omit<ProviderRow, "stripe
     individual,
     business_profile: {
       mcc: process.env.STRIPE_CONNECT_PROVIDER_MCC?.trim() || DEFAULT_PROVIDER_MCC,
+      ...(siteUrl ? { url: siteUrl } : {}),
       product_description: "Services à domicile réalisés comme travailleur autonome via la plateforme Jobizy.",
     },
     capabilities: { transfers: { requested: true } },
@@ -104,6 +117,31 @@ export function connectStatusFromAccount(account: Stripe.Account | null): Connec
     disabled_reason: requirements?.disabled_reason ?? null,
     current_deadline: requirements?.current_deadline ? new Date(requirements.current_deadline * 1000).toISOString() : null,
   };
+}
+
+/** Journalise le refus exact de Stripe (jamais de donnée personnelle ni de clé). */
+function logStripeError(action: string, providerId: string, error: unknown) {
+  if (error instanceof Stripe.errors.StripeError) {
+    console.error(`[connect] ${action} failed`, {
+      provider_profile_id: providerId,
+      type: error.type,
+      code: error.code,
+      param: error.param,
+      status: error.statusCode,
+      request_id: error.requestId,
+      message: error.message,
+    });
+  } else {
+    console.error(`[connect] ${action} failed`, { provider_profile_id: providerId, error });
+  }
+}
+
+/** Refus dû aux réglages Connect de la plateforme : le prestataire ne peut rien y faire. */
+function isPlatformSetupError(error: unknown) {
+  return (
+    error instanceof Stripe.errors.StripeError &&
+    /platform-profile|losses|managing risk|responsibilit|signed up for connect|legacy `?type/i.test(error.message)
+  );
 }
 
 async function loadProvider(userId: string) {
@@ -173,7 +211,8 @@ export async function getProviderConnectStatus(userId: string) {
     const account = await getStripeClient().accounts.retrieve(provider.stripe_account_id);
     const status = (await syncConnectedAccount(account)) ?? connectStatusFromAccount(account);
     return { provider, status };
-  } catch {
+  } catch (error) {
+    logStripeError("account status", provider.id, error);
     // Stripe inaccessible : on renvoie la dernière valeur connue.
     return {
       provider,
@@ -216,8 +255,11 @@ export async function createProviderOnboardingLink(userId: string, urls: { refre
     return { url: link.url };
   } catch (error) {
     if (error instanceof ApiError) throw error;
-    const message = error instanceof Error ? error.message : "Erreur Stripe";
-    throw new ApiError(502, "STRIPE_CONNECT_FAILED", `Configuration des versements impossible : ${message}`);
+    logStripeError("onboarding", provider.id, error);
+    if (isPlatformSetupError(error)) {
+      throw new ApiError(503, "STRIPE_CONNECT_PLATFORM_SETUP", "Les versements ne sont pas encore ouverts. L'equipe Jobizy doit terminer leur configuration.");
+    }
+    throw new ApiError(502, "STRIPE_CONNECT_FAILED", "Configuration des versements impossible. Reessayez.");
   }
 }
 

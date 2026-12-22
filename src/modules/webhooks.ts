@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { finalizeOrderPayment } from "../services/orders";
+import { expireCheckoutSession, finalizeOrderPayment, recordStripeDispute, recordStripeRefund } from "../services/orders";
 import Stripe from "stripe";
 import { execute, hasColumn, query, queryOne, withTransaction } from "../core/db";
 import { ApiError } from "../core/errors";
@@ -733,6 +733,17 @@ function mapStripeSubscriptionStatus(status: Stripe.Subscription.Status) {
   }
 }
 
+/** Vérifie la signature ; un secret erroné répond 400 (et non 500) pour être lisible dans Stripe. */
+function verifyStripeEvent(body: unknown, signature: string, secret: string) {
+  try {
+    return getStripeClient().webhooks.constructEvent(body as Buffer, signature, secret);
+  } catch (error) {
+    if (!(error instanceof Stripe.errors.StripeSignatureVerificationError)) throw error;
+    console.warn("[stripe] webhook signature refused");
+    throw new ApiError(400, "STRIPE_SIGNATURE_INVALID", "Invalid Stripe signature");
+  }
+}
+
 export function webhooksRouter() {
   const router = Router();
 
@@ -745,7 +756,7 @@ export function webhooksRouter() {
         throw new ApiError(400, "STRIPE_SIGNATURE_MISSING", "Missing Stripe signature");
       }
 
-      const event = getStripeClient().webhooks.constructEvent(req.body as Buffer, signature, getStripeWebhookSecret());
+      const event = verifyStripeEvent(req.body, signature, getStripeWebhookSecret());
 
       if (await hasProcessedStripeEvent(event.id)) {
         return ok(res, { received: true, type: event.type, duplicate: true });
@@ -768,6 +779,16 @@ export function webhooksRouter() {
           }
           break;
         }
+        case "checkout.session.expired":
+          await expireCheckoutSession((event.data.object as Stripe.Checkout.Session).id);
+          break;
+        case "charge.refunded":
+          await recordStripeRefund((event.data.object as Stripe.Charge).id);
+          break;
+        case "charge.dispute.created":
+        case "charge.dispute.closed":
+          await recordStripeDispute((event.data.object as Stripe.Dispute).id);
+          break;
         case "customer.subscription.updated":
         case "customer.subscription.deleted":
           await syncSubscriptionFromStripeSubscription(event.data.object as Stripe.Subscription);
@@ -795,11 +816,7 @@ export function webhooksRouter() {
         throw new ApiError(400, "STRIPE_SIGNATURE_MISSING", "Missing Stripe signature");
       }
 
-      const event = getStripeClient().webhooks.constructEvent(
-        req.body as Buffer,
-        signature,
-        getStripeConnectWebhookSecret(),
-      );
+      const event = verifyStripeEvent(req.body, signature, getStripeConnectWebhookSecret());
 
       if (await hasProcessedStripeEvent(event.id)) {
         return ok(res, { received: true, type: event.type, duplicate: true });
