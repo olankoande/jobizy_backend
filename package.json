@@ -21,7 +21,7 @@
     "jsonwebtoken": "^9.0.3",
     "morgan": "^1.10.0",
     "mysql2": "^3.14.1",
-    "nodemailer": "^8.0.4",
+    "nodemailer": "^10.1.4",
     "pdfkit": "^0.18.0",
     "stripe": "^20.4.1",
     "swagger-ui-express": "^5.0.1",
